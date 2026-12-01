@@ -1,0 +1,2 @@
+-keep class com.hikari.player.** { *; }
+-keep class androidx.media3.** { *; }

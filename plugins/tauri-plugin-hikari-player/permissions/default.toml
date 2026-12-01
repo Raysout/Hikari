@@ -1,0 +1,16 @@
+[default]
+description = "Default permissions for hikari-player mobile plugin"
+permissions = [
+    "allow-init-player",
+    "allow-load",
+    "allow-set-paused",
+    "allow-seek",
+    "allow-set-speed",
+    "allow-set-volume",
+    "allow-enter-pip",
+    "allow-set-landscape",
+    "allow-set-brightness",
+    "allow-destroy-player",
+    "allow-register-listener",
+    "allow-remove-listener",
+]
