@@ -1,23 +1,31 @@
 # Hikari
 
-Лёгкий кроссплатформенный аниме-плеер и каталог для **Windows** и **Android**, построенный на **Tauri v2**, **Rust**, **Svelte 5** и нативных видеодвижках (**`libmpv`** на Desktop и **Media3 `ExoPlayer`** на Android).
+Лёгкий кроссплатформенный аниме-плеер, читалка манги и каталог для **Windows**, **Android** и **Google TV / Android TV**, построенный на **Tauri v2**, **Rust**, **Svelte 5** и нативных видеодвижках (**`libmpv`** на Desktop и **Media3 `ExoPlayer`** на Android / Google TV).
 
 ## Ключевые возможности
 
 ### Нативное воспроизведение без `<video>` в WebView
 - **Windows (`libmpv`):** вывод видео через `tauri-plugin-libmpv` (`vo=gpu`) с аппаратным декодированием (`hwdec=auto-safe`), настраиваемым лимитом буфера в ОЗУ (`demuxer-max-bytes`, по умолчанию 64 МБ) и прозрачным HUD-оверлеем поверх видеоповерхности.
-- **Android (`Media3 ExoPlayer`):** собственный Tauri-плагин `tauri-plugin-hikari-player` (`androidx.media3:media3-exoplayer` 1.4.1), рендерящий видео в `TextureView` под прозрачным WebView с аппаратным декодированием `MediaCodec`, поддержкой HLS/MP4, передачей HTTP-заголовков CDN (`Referer`, `User-Agent`), управлением `AudioFocus`, ориентацией экрана и яркостью.
+- **Android / Google TV (`Media3 ExoPlayer`):** собственный Tauri-плагин `tauri-plugin-hikari-player` (`androidx.media3:media3-exoplayer` + `media3-session` 1.4.1), рендерящий видео в `TextureView` под прозрачным WebView с аппаратным декодированием `MediaCodec`, поддержкой HLS/MP4, передачей HTTP-заголовков CDN (`Referer`, `User-Agent`), управлением `AudioFocus`, `FLAG_KEEP_SCREEN_ON`, `MediaSession`, ориентацией экрана и яркостью.
+
+### Порт на Google TV / Android TV
+- **Автоопределение TV-режима:** нативная проверка `FEATURE_LEANBACK` / `UI_MODE_TYPE_TELEVISION` с возможностью ручного переключения в Настройках (или `?tv=1`) для тестирования на ПК.
+- **Управление пультом (Spatial Navigation):** единый движок D-pad навигации (`src/lib/tvNav.ts`) для стрелок `↑ ↓ ← →`, `OK` и `Back` с изоляцией фокуса в модалках/дроверах, восстановлением фокуса после закрытия и автоматической подгрузкой новых страниц каталога.
+- **Упрощённый 10-foot интерфейс:** компактный левый сайдбар без лишних разделов (манга скрыта на ТВ), без громоздкого Hero-баннера и с плотной, хорошо читаемой с дивана сеткой постеров.
+- **Голосовой поиск:** нативный системный ввод Google TV (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`, работает с микрофоном пульта на RU / EN без доп. разрешений), кнопка микрофона в поиске и перехват аппаратной кнопки поиска пульта (`KEYCODE_SEARCH`).
+- **TV-плеер:** раздельное поведение пульта при скрытом и открытом HUD, защита от сна экрана (`FLAG_KEEP_SCREEN_ON`), аппаратные медиа-кнопки (`Play/Pause`, `FF`, `RW`, `Next/Prev`, `Menu`) и боковые D-pad панели выбора озвучки, качества и скорости вместо нативных `<select>`.
+- **Совместимость с ТВ-приставками:** сборка универсального APK сразу под `arm64-v8a` (`aarch64`) и 32-битный `armeabi-v7a` (`armv7`).
 
 ### Умный плеер и режимы просмотра
-- **Переключение на лету:** смена источника, озвучки и качества (`1080p` / `720p` / `480p` и др.) с сохранением текущей позиции воспроизведения, а также управление скоростью.
+- **Переключение на лету:** смена источника, озвучки и качества (`1080p` / `720p` / `480p` и др.) с сохранением текущей позиции воспроизведения, а также управление скоростью (`1.0x` – `2.0x`).
 - **Пропуск опенинга/эндинга и авто-переход:** маркеры OP/ED на таймлайне (по таймкодам провайдера), кнопки пропуска, опциональный авто-пропуск опенинга, карточка следующей серии за 15 секунд до конца (или во время эндинга) и авто-переход по окончании серии.
 - **Picture-in-Picture (PiP):**
   - **Windows:** компактное frameless-окно поверх всех окон (`480×270` с пропорциями `16:9` и изменением размера), настраиваемая прозрачность и режим **«Для игр» (Click-Through)** с пропуском кликов (`set_ignore_cursor_events`).
-  - **Android:** системный PiP (`16:9`) с автоматическим скрытием HTML-оверлея.
+  - **Android (смартфоны):** системный PiP (`16:9`) с автоматическим скрытием HTML-оверлея.
 - **Автосохранение прогресса:** позиция, номер серии, выбранный провайдер, озвучка и качество сохраняются каждые 6 секунд и при закрытии плеера в локальной SQLite-базе.
 
-### Каталог и агрегатор источников
-- **6 провайдеров контента** за общим контрактом `AnimeProvider`:
+### Каталог аниме и агрегатор источников
+- **6 провайдеров аниме** за общим контрактом `AnimeProvider`:
   - **AniLibria / AniLiberty** (`anilibria.top/api/v1`)
   - **YummyAnime** (`api.yani.tv`)
   - **AnimeVost** (`api.animevost.org/v1`)
@@ -26,13 +34,18 @@
   - **Kodik** (`kodik-api.com`, с поддержкой пользовательского токена и зеркала)
 - **Два режима каталога:** прямой агрегатор включённых сайтов или каталог **Shikimori** (с автоматическим fallback на провайдеры при недоступности Shikimori).
 - **Метаданные и постеры:** интеграция с **Shikimori API** и резервное разрешение обложек через **AniList GraphQL API** (с кэшированием в памяти и дисковым LRU-кэшем).
-- **Удобная навигация:** блок «Продолжить просмотр», ротирующийся Hero-баннер, бесконечный скролл, быстрые фильтры (провайдеры, рейтинг `★ 8.0+`, сериалы, фильмы) и сортировка (популярные, рейтинг, новинки).
+- **Удобная навигация:** блок «Продолжить просмотр», ротирующийся Hero-баннер (Desktop / смартфоны), бесконечный скролл, быстрые фильтры (провайдеры, рейтинг `★ 8.0+`, сериалы, фильмы) и сортировка (популярные, рейтинг, новинки).
+
+### Читалка манги (Windows и Android-смартфоны)
+- **3 провайдера манги:** **MangaLib**, **ReManga** и **MangaDex** за общим контрактом `MangaProvider` с локальным прокси изображений (`hikari-manga://`) и дисковым кэшем.
+- **Гибкая читалка:** режимы Webtoon, RTL, LTR и двойная страница, подгонка по ширине/высоте/оригиналу, регулировка яркости и тёплого ночного оттенка.
+- **Библиотека и офлайн:** история чтения, избранное с синхронизацией Shikimori и фоновая загрузка глав для чтения без сети.
 
 ### Интеграции, офлайн-библиотека и интерфейс
 - **Shikimori OAuth2:** авторизация по коду, хранение токенов локально в SQLite и синхронизация статусов/оценок списков («Смотрю», «В планах», «Просмотрено», «Отложено», «Брошено»).
 - **Discord Rich Presence (Windows):** отображение текущего тайтла, серии, озвучки/провайдера, статуса паузы/таймкодов, постера (с fallback через AniList) и кнопки перехода на Shikimori; поддержка режима «Смотрит» / «Играет» и приватного режима скрытия названия. Настраивается через свой `Client ID` в разделе Настройки.
 - **Офлайн-загрузки:** фоновая очередь загрузок в SQLite с лимитом одновременных задач; прямая загрузка MP4 и скачивание HLS (через `ffmpeg` с ремуксингом в `.mp4` либо встроенным Rust-загрузчиком сегментов в `.ts` при отсутствии `ffmpeg`). При наличии локального файла плеер автоматически открывает его без сети.
-- **Локализация и темы:** полный интерфейс на **RU / EN**, отдельный выбор языка названий аниме, быстрый переключатель `RU / EN` в шапке и 5 цветовых акцентов (`Rose`, `Violet`, `Sky`, `Emerald`, `Amber`).
+- **Локализация и темы:** полный интерфейс на **RU / EN**, отдельный выбор языка названий аниме, быстрый переключатель `RU / EN` и 5 цветовых акцентов (`Rose`, `Violet`, `Sky`, `Emerald`, `Amber`).
 
 ---
 
@@ -43,6 +56,7 @@
 | :--- | :--- |
 | Пауза / воспроизведение | `Space` или двойной клик по видео |
 | Перемотка `-5с` / `+5с` | `←` / `→` |
+| Полноэкранный режим | `F` / `F11` |
 | Вкл./выкл. PiP | `P` |
 | Закрыть список серий / выйти из PiP / закрыть плеер | `Esc` |
 
@@ -53,7 +67,19 @@
 | Вкл./выкл. Click-Through («Для игр») в PiP | `Alt + Shift + C` |
 | Пауза / воспроизведение | `Alt + Shift + Space` |
 
-### Жесты в плеере (Android)
+### Пульт Google TV / Android TV
+| Контекст | Действие | Кнопка пульта |
+| :--- | :--- | :--- |
+| Каталог и меню | Навигация, выбор, возврат | `▲ ▼ ◀ ▶`, `OK`, `Back` |
+| Каталог | Быстрый голосовой поиск | Кнопка поиска (`SEARCH`) или кнопка **«Голос»** |
+| Плеер (HUD скрыт) | Пауза / пропуск OP / след. серия | `OK` |
+| Плеер (HUD скрыт) | Быстрая перемотка `-10с` / `+10с` | `◀` / `▶` |
+| Плеер (HUD скрыт) | Открыть панель управления (HUD) | `▲` / `▼` |
+| Плеер (HUD открыт) | Перемещение по кнопкам, перемотка на таймлайне | `▲ ▼ ◀ ▶`, `OK` |
+| Плеер | Скрыть HUD / закрыть дровер / выйти | `Back` |
+| Плеер | Аппаратные медиа-кнопки и HDMI-CEC | `Play/Pause`, `FF`, `RW`, `Next`, `Prev`, `Menu` |
+
+### Жесты в плеере (Android-смартфоны)
 - **Одиночный тап:** показать / скрыть интерфейс управления.
 - **Двойной тап по левой / правой трети экрана:** перемотка `-10с` / `+10с`.
 - **Вертикальный свайп по левой половине:** регулировка яркости.
@@ -68,18 +94,21 @@ Hikari/
 ├── crates/
 │   └── anime-core/                      # Платформо-независимое Rust-ядро
 │       ├── migrations/
-│       │   └── 0001_init.sql            # Схема SQLite (кэш, прогресс, избранное, загрузки, настройки)
+│       │   ├── 0001_init.sql            # Базовая схема SQLite (аниме, прогресс, загрузки, настройки)
+│       │   ├── 0002_manga.sql           # Таблицы манги (кэш, история, избранное)
+│       │   └── 0003_manga_downloads.sql # Очередь офлайн-загрузок манги
 │       └── src/
 │           ├── cache/                   # Ограничение размера дискового кэша (150 MiB)
 │           ├── catalog/                 # Клиенты Shikimori (API + OAuth2) и AniList (обложки)
 │           ├── db/                      # Слой работы с SQLite (rusqlite + bundled)
-│           ├── downloader/              # Очередь фоновых загрузок (MP4 / HLS через ffmpeg или native)
+│           ├── downloader/              # Очередь фоновых загрузок аниме (MP4 / HLS)
+│           ├── manga/                   # Провайдеры манги (MangaLib, ReManga, MangaDex), прокси и загрузчик
 │           ├── providers/               # Trait AnimeProvider, агрегатор и адаптеры 6 провайдеров
 │           ├── error.rs                 # Типы ошибок ядра
 │           └── models.rs                # Общие модели данных
 ├── plugins/
-│   └── tauri-plugin-hikari-player/      # Нативный плагин плеера для Android
-│       ├── android/                     # Kotlin-реализация на Media3 ExoPlayer + PiP
+│   └── tauri-plugin-hikari-player/      # Нативный плагин плеера и TV-возможностей для Android
+│       ├── android/                     # Kotlin: Media3 ExoPlayer, MediaSession, PiP, TV-детект, голосовой поиск
 │       ├── permissions/                 # Разрешения Tauri-плагина
 │       └── src/lib.rs                   # Rust-мост для мобильных команд плагина
 ├── src-tauri/                           # Оболочка Tauri v2
@@ -88,24 +117,24 @@ Hikari/
 │   ├── tauri.conf.json                  # Основная конфигурация Tauri (прозрачное frameless-окно)
 │   ├── tauri.windows.conf.json          # Подключение бинарников из src-tauri/lib/ для Windows
 │   └── src/
-│       ├── commands.rs                  # Tauri IPC-команды для фронтенда
+│       ├── commands.rs                  # Tauri IPC-команды для фронтенда (аниме и манга)
 │       ├── desktop.rs                   # Windows PiP, Click-Through и глобальные хоткеи
 │       ├── discord_rpc.rs               # Фоновый воркер Discord Rich Presence
-│       └── lib.rs                       # Точка входа, инициализация AppState и плагинов
+│       └── lib.rs                       # Точка входа, протокол hikari-manga://, инициализация AppState
 ├── src/                                 # Интерфейс на Svelte 5 + TypeScript
-│   ├── components/                      # CatalogView, DetailsModal, PlayerOverlay, DownloadsView, HistoryFavoritesView, SettingsView, TitleBar
-│   ├── lib/                             # api.ts, player.ts, mpv.ts, discord.ts, i18n.ts, theme.ts, types.ts
-│   ├── App.svelte                       # Корневой компонент и навигация
-│   └── app.css                          # Глобальные стили и адаптивная вёрстка
+│   ├── components/                      # Аниме-компоненты (CatalogView, DetailsModal, PlayerOverlay, ...) и манга-читалка (Manga*.svelte)
+│   ├── lib/                             # api.ts, player.ts, tvNav.ts, mpv.ts, discord.ts, i18n.ts, theme.ts, types.ts
+│   ├── App.svelte                       # Корневой компонент, TV/Desktop/Mobile shell и навигация
+│   └── app.css                          # Глобальные стили, адаптивная и 10-foot TV вёрстка
 ├── Cargo.toml                           # Rust workspace (anime-core, tauri-plugin-hikari-player, src-tauri)
 └── package.json                         # Скрипты Vite / Svelte / Tauri CLI
 ```
 
 ### Хранение данных
 В директории данных приложения (`app_data_dir`) создаются:
-- `hikari.db` — локальная SQLite-база (режим WAL) с таблицами `anime_cache`, `provider_mappings`, `watch_progress`, `favorites`, `downloads`, `providers_config`, `shikimori_auth`, `app_settings`.
-- `cache/` — дисковый кэш (автоматически очищается при превышении 150 МБ).
-- Настройки Discord RPC (`hikari.discordRpc`), акцентная тема (`hikari.accent`) и состояние боковой панели (`hikari.sidebarCollapsed`) хранятся в `localStorage` интерфейса.
+- `hikari.db` — локальная SQLite-база (режим WAL) с таблицами аниме и манги (`anime_cache`, `provider_mappings`, `watch_progress`, `favorites`, `downloads`, `providers_config`, `shikimori_auth`, `app_settings` и таблицы манги).
+- `cache/` — дисковый кэш обложек и страниц манги (автоматически очищается при превышении 150 МБ).
+- Настройки Discord RPC (`hikari.discordRpc`), акцентная тема (`hikari.accent`), состояние боковой панели (`hikari.sidebarCollapsed`) и ручной оверрайд TV-режима (`hikari.tvMode`) хранятся в `localStorage` интерфейса.
 
 ---
 
@@ -117,8 +146,8 @@ Hikari/
 - **Windows:**
   - Для воспроизведения видео поместите `libmpv-2.dll` и `libmpv-wrapper.dll` в `src-tauri/lib/` (см. [tauri-plugin-libmpv](https://github.com/nini22P/tauri-plugin-libmpv); папка `src-tauri/lib/**/*` упаковывается в сборку через `src-tauri/tauri.windows.conf.json`).
   - Опционально: `ffmpeg.exe` в `PATH` (или в ресурсах `bin/ffmpeg.exe`) для ремуксинга HLS-загрузок в `.mp4`. Без `ffmpeg` HLS-потоки сохраняются встроенным загрузчиком в `.ts`.
-- **Android:**
-  - Android SDK (`ANDROID_HOME`), Android NDK (`NDK_HOME`), JDK 17/21 и Rust-таргет `aarch64-linux-android`.
+- **Android / Google TV:**
+  - Android SDK (`ANDROID_HOME`), Android NDK (`NDK_HOME`), JDK 17/21 и Rust-таргеты `aarch64-linux-android` + `armv7-linux-androideabi`.
   - При первой сборке инициализируйте Android-проект командой `npx tauri android init`.
 
 ### Команды разработки и сборки
@@ -140,8 +169,12 @@ npm run tauri dev
 # Сборка релизного установщика Windows (.exe / .msi)
 npm run tauri build
 
-# Сборка релизного Android APK (aarch64)
-npx tauri android build --apk -t aarch64
+# Сборка универсального APK для Android и Google TV (arm64-v8a + armeabi-v7a)
+npm run android:tv
+
+# Установка собранного APK на Google TV по Wi-Fi (ADB)
+adb connect <IP_телевизора>:5555
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
 ```
 
 ---
