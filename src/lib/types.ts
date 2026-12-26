@@ -156,3 +156,106 @@ export interface ShikimoriAuthInfo {
   refreshToken: string;
   expiresAt: number;
 }
+
+export type MediaMode = "anime" | "manga";
+
+export type ReadingMode = "webtoon" | "rtl" | "ltr" | "double";
+
+export interface MangaSummary {
+  mangaKey: string;
+  shikimoriId: number | null;
+  malId: number | null;
+  titleRu: string;
+  titleEn: string | null;
+  kind: string | null;
+  status: string | null;
+  year: number | null;
+  chaptersTotal: number | null;
+  volumesTotal: number | null;
+  score: number | null;
+  posterUrl: string | null;
+  genres: string[];
+  sourceHint: string | null;
+}
+
+export interface ChapterInfo {
+  id: string;
+  volume: string | null;
+  chapter: number;
+  chapterLabel: string;
+  title: string | null;
+  language: string;
+  scanlationGroup: string | null;
+  pagesCount: number | null;
+  publishedAt: string | null;
+  chapterRef: string;
+}
+
+export interface MangaProviderSourceMatch {
+  providerId: string;
+  providerName: string;
+  providerMangaId: string;
+  title: string;
+  chapters: ChapterInfo[];
+}
+
+export interface MangaDetails {
+  summary: MangaSummary;
+  synopsis: string | null;
+  sources: MangaProviderSourceMatch[];
+}
+
+export interface MangaPage {
+  index: number;
+  url: string;
+  headers: Record<string, string>;
+}
+
+export interface ReadingProgress {
+  mangaKey: string;
+  lastChapter: number;
+  lastVolume: string | null;
+  lastChapterRef: string | null;
+  lastPage: number;
+  totalPages: number;
+  scrollPct: number;
+  preferredProviderId: string | null;
+  preferredGroup: string | null;
+  preferredLang: string | null;
+  readingMode: ReadingMode;
+  updatedAt: number;
+}
+
+export interface MangaHistoryEntry {
+  progress: ReadingProgress;
+  manga: MangaSummary | null;
+}
+
+export interface MangaFavoriteEntry {
+  mangaKey: string;
+  listStatus: string;
+  readChapters: number;
+  userScore: number | null;
+  syncedShiki: boolean;
+  updatedAt: number;
+  manga: MangaSummary | null;
+}
+
+export interface MangaDownloadTask {
+  id: string;
+  mangaKey: string;
+  mangaTitle: string;
+  providerId: string;
+  chapterRef: string;
+  chapterNum: number;
+  chapterLabel: string;
+  chapterTitle: string | null;
+  language: string;
+  dirPath: string;
+  status: DownloadStatus;
+  pagesDownloaded: number;
+  pagesTotal: number;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+}

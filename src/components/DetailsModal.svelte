@@ -3,6 +3,7 @@
   import { api } from "../lib/api";
   import { syncDiscordDetails } from "../lib/discord";
   import { formatClock, getDict, pickAnimeTitle, pickSecondaryTitle } from "../lib/i18n";
+  import { focusFirstInScope } from "../lib/tvNav";
   import type {
     AnimeDetails,
     AnimeSummary,
@@ -17,6 +18,7 @@
     anime: AnimeSummary;
     lang: Lang;
     titleLang: Lang;
+    tvMode?: boolean;
     onClose: () => void;
     onPlay: (ctx: {
       details: AnimeDetails;
@@ -29,8 +31,9 @@
     onDownloadQueued: () => void;
   }
 
-  let { anime, lang, titleLang, onClose, onPlay, onDownloadQueued }: Props = $props();
+  let { anime, lang, titleLang, tvMode = false, onClose, onPlay, onDownloadQueued }: Props = $props();
   const t = $derived(getDict(lang));
+  let modalEl: HTMLDivElement | undefined = $state();
 
   let details = $state<AnimeDetails | null>(null);
   let loading = $state(true);
@@ -130,6 +133,11 @@
       error = String(e);
     } finally {
       loading = false;
+      if (tvMode) {
+        window.setTimeout(() => {
+          focusFirstInScope(modalEl);
+        }, 40);
+      }
     }
   });
 
@@ -227,16 +235,18 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && onClose()} />
+<svelte:window onkeydown={(e) => !tvMode && e.key === "Escape" && onClose()} />
 
 <div class="modal-backdrop" role="presentation" onclick={onClose}>
   <div
     class="modal"
+    bind:this={modalEl}
+    data-tv-scope="modal"
     role="dialog"
     aria-modal="true"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === "Escape" && onClose()}
+    onkeydown={(e) => !tvMode && e.key === "Escape" && onClose()}
   >
     <button class="close-btn" onclick={onClose} aria-label={t.close}>✕</button>
 
@@ -294,23 +304,49 @@
 
             <div class="actions-row">
               {#if progress && currentVoice}
-                <button class="btn primary" onclick={resumeLast}>
+                <button class="btn primary" data-tv-autofocus onclick={resumeLast}>
                   {t.resumeEpisode} {progress.lastEpisode}, {formatClock(progress.positionSec)})
                 </button>
               {:else if currentVoice?.episodes[0]}
-                <button class="btn primary" onclick={() => playEpisode(currentVoice.episodes[0])}>
+                <button
+                  class="btn primary"
+                  data-tv-autofocus
+                  onclick={() => playEpisode(currentVoice.episodes[0])}
+                >
                   {t.watchFromFirst}
                 </button>
               {/if}
 
-              <select class="select-box" bind:value={favStatus} onchange={updateFavorite}>
-                <option value="none">{t.addToList}</option>
-                <option value="watching">{t.statusWatching}</option>
-                <option value="planned">{t.statusPlanned}</option>
-                <option value="completed">{t.statusCompleted}</option>
-                <option value="on_hold">{t.statusOnHold}</option>
-                <option value="dropped">{t.statusDropped}</option>
-              </select>
+              {#if tvMode}
+                <div class="tv-status-pills">
+                  {#each [
+                    { id: "watching", label: t.statusWatching },
+                    { id: "planned", label: t.statusPlanned },
+                    { id: "completed", label: t.statusCompleted },
+                    { id: "on_hold", label: t.statusOnHold },
+                  ] as st (st.id)}
+                    <button
+                      type="button"
+                      class="pill {favStatus === st.id ? 'active' : ''}"
+                      onclick={() => {
+                        favStatus = favStatus === st.id ? "none" : st.id;
+                        updateFavorite();
+                      }}
+                    >
+                      {favStatus === st.id ? `♥ ${st.label}` : st.label}
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <select class="select-box" bind:value={favStatus} onchange={updateFavorite}>
+                  <option value="none">{t.addToList}</option>
+                  <option value="watching">{t.statusWatching}</option>
+                  <option value="planned">{t.statusPlanned}</option>
+                  <option value="completed">{t.statusCompleted}</option>
+                  <option value="on_hold">{t.statusOnHold}</option>
+                  <option value="dropped">{t.statusDropped}</option>
+                </select>
+              {/if}
             </div>
           </div>
         </div>
@@ -353,12 +389,26 @@
                 {/if}
                 <div class="voice-tools">
                   <span class="label">{t.qualityLabel}</span>
-                  <select class="select-box" bind:value={preferredQuality}>
-                    <option value="1080p">1080p</option>
-                    <option value="720p">720p</option>
-                    <option value="480p">480p</option>
-                    <option value="360p">360p</option>
-                  </select>
+                  {#if tvMode}
+                    <div class="tv-quality-pills">
+                      {#each ["1080p", "720p", "480p", "360p"] as q (q)}
+                        <button
+                          type="button"
+                          class="pill {preferredQuality === q ? 'active' : ''}"
+                          onclick={() => (preferredQuality = q)}
+                        >
+                          {q}
+                        </button>
+                      {/each}
+                    </div>
+                  {:else}
+                    <select class="select-box" bind:value={preferredQuality}>
+                      <option value="1080p">1080p</option>
+                      <option value="720p">720p</option>
+                      <option value="480p">480p</option>
+                      <option value="360p">360p</option>
+                    </select>
+                  {/if}
                   <button class="btn sm" onclick={queueAllDownloads}>{t.downloadAll}</button>
                 </div>
               </div>
@@ -1098,5 +1148,107 @@
     overflow-y: visible;
     flex-shrink: 0;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  }
+
+  .tv-status-pills,
+  .tv-quality-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  /* ================= Google TV 10-foot Modal ================= */
+  :global(html.is-tv) .modal-backdrop {
+    padding: 24px 36px;
+    background: rgba(5, 7, 12, 0.92);
+  }
+
+  :global(html.is-tv) .modal {
+    width: min(1160px, 100%);
+    height: auto;
+    max-height: calc(100vh - 48px);
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 28px 32px 32px;
+    gap: 20px;
+  }
+
+  :global(html.is-tv) .mobile-top-bar {
+    display: none;
+  }
+
+  :global(html.is-tv) .close-btn {
+    display: grid;
+    place-items: center;
+    top: 18px;
+    right: 18px;
+    width: 44px;
+    height: 44px;
+    font-size: 18px;
+    border-radius: 12px;
+  }
+
+  :global(html.is-tv) .header-wrap {
+    margin: -28px -32px 0;
+    padding: 28px 32px 20px;
+  }
+
+  :global(html.is-tv) .cover {
+    width: 174px;
+    height: 248px;
+    border-radius: 14px;
+  }
+
+  :global(html.is-tv) h2 {
+    font-size: 26px;
+    padding-right: 52px;
+  }
+
+  :global(html.is-tv) .sub {
+    font-size: 15px;
+  }
+
+  :global(html.is-tv) .synopsis {
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  :global(html.is-tv) .voice-list {
+    flex-wrap: wrap;
+    overflow: visible;
+    gap: 10px;
+  }
+
+  :global(html.is-tv) .voice-chip {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 14.5px;
+    border-radius: 10px;
+  }
+
+  :global(html.is-tv) .episodes {
+    max-height: none;
+    overflow-y: visible;
+    grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    gap: 12px;
+  }
+
+  :global(html.is-tv) .ep-row {
+    min-height: 60px;
+    border-radius: 12px;
+  }
+
+  :global(html.is-tv) .ep-num {
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  :global(html.is-tv) .ep-title {
+    font-size: 13.5px;
+  }
+
+  :global(html.is-tv) .ep-dl {
+    min-width: 44px;
   }
 </style>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { formatClock, getDict, pickAnimeTitle, pickSecondaryTitle } from "../lib/i18n";
+  import { isAndroidPlatform, startVoiceSearch } from "../lib/player";
   import type { AnimeSummary, HistoryEntry, Lang } from "../lib/types";
 
   interface Props {
@@ -9,6 +10,7 @@
     favoriteKeys: Set<string>;
     lang: Lang;
     titleLang: Lang;
+    tvMode?: boolean;
     loading: boolean;
     loadingMore: boolean;
     hasMore: boolean;
@@ -28,6 +30,7 @@
     favoriteKeys,
     lang,
     titleLang,
+    tvMode = false,
     loading,
     loadingMore,
     hasMore,
@@ -51,6 +54,9 @@
   let heroPaused = $state(false);
   let heroTimer: number | null = null;
   let quickFilter = $state<string>("all");
+  let voiceListening = $state(false);
+  let voiceError = $state<string | null>(null);
+  let voiceErrorTimer: number | null = null;
   let heroTouchX = 0;
   let heroTouchY = 0;
 
@@ -137,6 +143,27 @@
     onSearch(query, order, 1, sourceMode);
   }
 
+  async function triggerVoiceSearch() {
+    if (voiceListening) return;
+    voiceListening = true;
+    voiceError = null;
+    try {
+      const res = await startVoiceSearch(lang, t.voicePrompt);
+      if (!res.cancelled && res.text.trim()) {
+        query = res.text.trim();
+        onSearch(query, order, 1, sourceMode);
+      }
+    } catch {
+      voiceError = t.voiceUnavailable;
+      if (voiceErrorTimer) window.clearTimeout(voiceErrorTimer);
+      voiceErrorTimer = window.setTimeout(() => {
+        voiceError = null;
+      }, 3200);
+    } finally {
+      voiceListening = false;
+    }
+  }
+
   function handleScroll() {
     if (!wrapEl) return;
     showTopBtn = wrapEl.scrollTop > 260;
@@ -213,11 +240,14 @@
 
   onMount(() => {
     startHeroTimer();
+    window.addEventListener("hikari-voice-search", triggerVoiceSearch);
   });
 
   onDestroy(() => {
     observer?.disconnect();
+    window.removeEventListener("hikari-voice-search", triggerVoiceSearch);
     if (heroTimer) window.clearInterval(heroTimer);
+    if (voiceErrorTimer) window.clearTimeout(voiceErrorTimer);
   });
 </script>
 
@@ -228,12 +258,16 @@
         <h3>{t.continueWatching}</h3>
       </div>
       <div class="continue-strip">
-        {#each history.filter((h) => h.anime) as entry (entry.progress.animeKey)}
+        {#each history.filter((h) => h.anime) as entry, idx (entry.progress.animeKey)}
           {@const pct =
             entry.progress.durationSec > 0
               ? Math.min(100, (entry.progress.positionSec / entry.progress.durationSec) * 100)
               : 15}
-          <button class="cw-card" onclick={() => entry.anime && onSelect(entry.anime)}>
+          <button
+            class="cw-card"
+            data-tv-autofocus={idx === 0 ? "" : undefined}
+            onclick={() => entry.anime && onSelect(entry.anime)}
+          >
             <div class="cw-thumb">
               {#if entry.anime?.posterUrl}
                 <img src={entry.anime.posterUrl} alt={pickAnimeTitle(entry.anime, titleLang)} loading="lazy" />
@@ -256,7 +290,7 @@
     </section>
   {/if}
 
-  {#if !query.trim() && !loading && currentHero}
+  {#if !tvMode && !query.trim() && !loading && currentHero}
     {@const heroPrimary = pickAnimeTitle(currentHero, titleLang)}
     {@const heroSecondary = pickSecondaryTitle(currentHero, titleLang)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -296,7 +330,11 @@
           {/if}
 
           <div class="hero-actions">
-            <button class="btn primary" onclick={() => onSelect(currentHero)}>
+            <button
+              class="btn primary"
+              data-tv-autofocus={history.length === 0 ? "" : undefined}
+              onclick={() => onSelect(currentHero)}
+            >
               {t.watchNow}
             </button>
             <button
@@ -313,10 +351,11 @@
         {/if}
       {/key}
 
-      {#if featured.length > 1}
+      {#if featured.length > 1 && !tvMode}
         <button
           type="button"
           class="hero-arrow prev"
+          data-tv-ignore
           onclick={() => selectHero(heroIdx - 1)}
           aria-label={t.prevSlide}
         >
@@ -325,13 +364,14 @@
         <button
           type="button"
           class="hero-arrow next"
+          data-tv-ignore
           onclick={() => selectHero(heroIdx + 1)}
           aria-label={t.nextSlide}
         >
           ›
         </button>
 
-        <div class="hero-dots">
+        <div class="hero-dots" data-tv-ignore>
           {#each featured as _, idx}
             <button
               class="dot-btn {heroIdx % featured.length === idx ? 'active' : ''}"
@@ -345,6 +385,46 @@
   {/if}
 
   <form class="toolbar" onsubmit={submitSearch}>
+    {#if tvMode || isAndroidPlatform}
+      <button
+        type="button"
+        class="btn voice-btn {voiceListening ? 'listening' : ''}"
+        onclick={triggerVoiceSearch}
+        title={t.voiceSearchBtn}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="12" rx="3" />
+          <path d="M5 10a7 7 0 0 0 14 0" />
+          <path d="M12 19v3" />
+          <path d="M8 22h8" />
+        </svg>
+        <span>{voiceListening ? t.voiceListening : t.voiceSearchBtn}</span>
+      </button>
+    {/if}
+
+    <input
+      class="search-input"
+      type="text"
+      bind:value={query}
+      placeholder={t.searchPlaceholder}
+    />
+
+    {#if query && tvMode}
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => {
+          query = "";
+          onSearch("", order, 1, sourceMode);
+        }}
+        title={t.clear}
+      >
+        ✕
+      </button>
+    {/if}
+
+    <button class="btn primary" type="submit">{t.findBtn}</button>
+
     <div class="mode-switch">
       <button
         type="button"
@@ -370,26 +450,43 @@
       </button>
     </div>
 
-    <input
-      class="search-input"
-      type="text"
-      bind:value={query}
-      placeholder={t.searchPlaceholder}
-    />
-
     {#if sourceMode === "shikimori"}
-      <select
-        class="select-box"
-        bind:value={order}
-        onchange={() => onSearch(query, order, 1, sourceMode)}
-      >
-        <option value="popularity">{t.sortPopularity}</option>
-        <option value="ranked">{t.sortRanked}</option>
-        <option value="aired_on">{t.sortAired}</option>
-      </select>
+      {#if tvMode}
+        <div class="mode-switch">
+          {#each [
+            { id: "popularity", label: t.sortPopularity },
+            { id: "ranked", label: t.sortRanked },
+            { id: "aired_on", label: t.sortAired },
+          ] as opt (opt.id)}
+            <button
+              type="button"
+              class="mode-btn {order === opt.id ? 'active' : ''}"
+              onclick={() => {
+                order = opt.id;
+                onSearch(query, opt.id, 1, sourceMode);
+              }}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <select
+          class="select-box"
+          bind:value={order}
+          onchange={() => onSearch(query, order, 1, sourceMode)}
+        >
+          <option value="popularity">{t.sortPopularity}</option>
+          <option value="ranked">{t.sortRanked}</option>
+          <option value="aired_on">{t.sortAired}</option>
+        </select>
+      {/if}
     {/if}
-    <button class="btn primary" type="submit">{t.findBtn}</button>
   </form>
+
+  {#if voiceError}
+    <div class="banner error">{voiceError}</div>
+  {/if}
 
   <div class="filter-strip">
     {#each filterChips as chip (chip.id)}
@@ -417,7 +514,7 @@
     <div class="empty">{t.nothingFound}</div>
   {:else}
     <div class="grid">
-      {#each filteredItems as anime (anime.animeKey + (anime.sourceHint ?? ""))}
+      {#each filteredItems as anime, idx (anime.animeKey + (anime.sourceHint ?? ""))}
         {@const isFav = favoriteKeys.has(anime.animeKey)}
         {@const displayTitle = pickAnimeTitle(anime, titleLang)}
         {@const prog = historyMap.get(anime.animeKey)}
@@ -431,6 +528,13 @@
           class="card"
           role="button"
           tabindex="0"
+          data-tv-focusable
+          data-tv-autofocus={idx === 0 && history.length === 0 ? "" : undefined}
+          onfocus={() => {
+            if (tvMode && hasMore && !loadingMore && idx >= filteredItems.length - 8) {
+              onLoadMore();
+            }
+          }}
           onclick={() => onSelect(anime)}
           onkeydown={(e) => e.key === "Enter" && onSelect(anime)}
         >
@@ -447,19 +551,26 @@
               <span class="badge score">★ {anime.score.toFixed(1)}</span>
             {/if}
 
-            <button
-              type="button"
-              class="fav-btn {isFav ? 'active' : ''}"
-              onclick={(e) => {
-                e.stopPropagation();
-                onToggleFavorite(anime);
-              }}
-              title={isFav ? t.removeFavoriteTitle : t.addToFavorites}
-            >
-              {isFav ? "♥" : "♡"}
-            </button>
+            {#if !tvMode}
+              <button
+                type="button"
+                class="fav-btn {isFav ? 'active' : ''}"
+                data-tv-ignore
+                onclick={(e) => {
+                  e.stopPropagation();
+                  onToggleFavorite(anime);
+                }}
+                title={isFav ? t.removeFavoriteTitle : t.addToFavorites}
+              >
+                {isFav ? "♥" : "♡"}
+              </button>
+            {:else if isFav}
+              <span class="fav-indicator" aria-hidden="true">♥</span>
+            {/if}
 
-            <span class="badge source">{sourceLabel(anime)}</span>
+            {#if !tvMode}
+              <span class="badge source">{sourceLabel(anime)}</span>
+            {/if}
             {#if prog}
               <span class="badge ep-prog">{t.epAbbr} {prog.lastEpisode}</span>
               <div class="card-progress"><div class="card-fill" style="width: {progPct}%"></div></div>
@@ -495,8 +606,8 @@
     </div>
   {/if}
 
-  {#if items.length > 0}
-    <div class="quick-nav">
+  {#if items.length > 0 && !tvMode}
+    <div class="quick-nav" data-tv-ignore>
       {#if showTopBtn}
         <button class="quick-btn" onclick={scrollToTop} title={t.scrollTop}>↑</button>
       {/if}
@@ -1353,5 +1464,192 @@
   :global(html.is-android) .quick-btn {
     width: 42px;
     height: 42px;
+  }
+
+  .fav-indicator {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: rgba(12, 14, 22, 0.88);
+    color: var(--accent-hover);
+    font-size: 16px;
+    z-index: 3;
+  }
+
+  .voice-btn {
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: #fff;
+    flex-shrink: 0;
+  }
+
+  .voice-btn svg {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+  }
+
+  .voice-btn.listening {
+    background: var(--accent);
+    border-color: var(--accent);
+    animation: voicePulse 1.1s ease-in-out infinite;
+  }
+
+  @keyframes voicePulse {
+    0%, 100% {
+      box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.55);
+    }
+    50% {
+      box-shadow: 0 0 0 8px rgba(var(--accent-rgb), 0);
+    }
+  }
+
+  /* ================= Google TV 10-foot Catalog (Compact & Clean) ================= */
+  :global(html.is-tv) .catalog-wrap {
+    padding: 16px 24px 32px 20px;
+    gap: 13px;
+  }
+
+  :global(html.is-tv) .section {
+    gap: 7px;
+  }
+
+  :global(html.is-tv) .sec-head h3 {
+    font-size: 16px;
+  }
+
+  :global(html.is-tv) .continue-strip {
+    gap: 11px;
+    padding: 3px 3px 6px;
+  }
+
+  :global(html.is-tv) .cw-card {
+    flex: 0 0 226px;
+    padding: 7px 9px;
+    gap: 10px;
+    border-radius: 11px;
+  }
+
+  :global(html.is-tv) .cw-thumb {
+    width: 48px;
+    height: 66px;
+  }
+
+  :global(html.is-tv) .cw-title {
+    font-size: 13.5px;
+    line-height: 1.25;
+  }
+
+  :global(html.is-tv) .cw-sub {
+    font-size: 12px;
+  }
+
+  :global(html.is-tv) .cw-voice {
+    display: none;
+  }
+
+  :global(html.is-tv) .cw-card:global(.tv-focused),
+  :global(html.is-tv) .cw-card:focus-visible {
+    transform: scale(1.03);
+    background: var(--surface-2);
+    border-color: var(--accent);
+  }
+
+  :global(html.is-tv) .cw-card:global(.tv-focused) .cw-play,
+  :global(html.is-tv) .cw-card:focus-visible .cw-play {
+    opacity: 1;
+  }
+
+  :global(html.is-tv) .toolbar {
+    gap: 8px;
+  }
+
+  :global(html.is-tv) .mode-switch {
+    width: auto;
+    padding: 3px;
+    gap: 3px;
+  }
+
+  :global(html.is-tv) .mode-btn {
+    flex: 0 0 auto;
+    min-height: 32px;
+    padding: 5px 11px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  :global(html.is-tv) .search-input {
+    min-width: 180px;
+    min-height: 38px;
+    padding: 7px 12px;
+    font-size: 14px;
+    border-radius: 9px;
+  }
+
+  :global(html.is-tv) .filter-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 7px;
+    padding: 2px 2px 4px;
+  }
+
+  :global(html.is-tv) .filter-pill {
+    min-height: 32px;
+    padding: 5px 12px;
+    font-size: 13px;
+  }
+
+  :global(html.is-tv) .grid {
+    grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+    gap: 13px;
+    padding: 4px 3px;
+  }
+
+  :global(html.is-tv) .card {
+    border-radius: 11px;
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  :global(html.is-tv) .card:global(.tv-focused),
+  :global(html.is-tv) .card:focus-visible {
+    transform: scale(1.05);
+    border-color: var(--accent);
+    background: var(--surface-2);
+  }
+
+  :global(html.is-tv) .card:global(.tv-focused) .card-play,
+  :global(html.is-tv) .card:focus-visible .card-play {
+    opacity: 1;
+  }
+
+  :global(html.is-tv) .card-body {
+    padding: 8px 9px 9px;
+    gap: 3px;
+  }
+
+  :global(html.is-tv) .card .title {
+    font-size: 13.5px;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  :global(html.is-tv) .card .meta {
+    font-size: 11.5px;
+  }
+
+  :global(html.is-tv) .badge {
+    font-size: 11px;
+    padding: 2px 6px;
+  }
+
+  :global(html.is-tv) .fav-indicator {
+    width: 24px;
+    height: 24px;
+    font-size: 13px;
   }
 </style>

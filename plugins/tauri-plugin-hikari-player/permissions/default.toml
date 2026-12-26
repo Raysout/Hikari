@@ -1,6 +1,8 @@
 [default]
 description = "Default permissions for hikari-player mobile plugin"
 permissions = [
+    "allow-get-device-info",
+    "allow-start-voice-search",
     "allow-init-player",
     "allow-load",
     "allow-set-paused",

@@ -8,6 +8,9 @@ use anime_core::cache::prune_disk_cache;
 use anime_core::catalog::shikimori::ShikimoriClient;
 use anime_core::db::Database;
 use anime_core::downloader::DownloadManager;
+use anime_core::manga::downloader::MangaDownloadManager;
+use anime_core::manga::image_cache::{decode_query_param, MangaImageProxy};
+use anime_core::manga::providers::MangaProviderRegistry;
 use anime_core::providers::ProviderRegistry;
 use commands::AppState;
 use tauri::Manager;
@@ -29,11 +32,50 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_libmpv::init());
 
     builder
+        .register_asynchronous_uri_scheme_protocol("hikari-manga", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let query = request.uri().query().unwrap_or("").to_string();
+            tauri::async_runtime::spawn(async move {
+                let Some(url) = decode_query_param(&query, "url") else {
+                    let resp = tauri::http::Response::builder()
+                        .status(400)
+                        .body(b"Missing url param".to_vec())
+                        .unwrap();
+                    responder.respond(resp);
+                    return;
+                };
+                let provider = decode_query_param(&query, "provider");
+                let state = app_handle.state::<AppState>();
+                let headers = state.manga_providers.image_headers_for(provider.as_deref());
+                match state.manga_images.fetch_image(&url, &headers).await {
+                    Ok((bytes, content_type)) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", content_type)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=86400")
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                    Err(e) => {
+                        tracing::warn!("hikari-manga image fetch failed for {}: {}", url, e);
+                        let resp = tauri::http::Response::builder()
+                            .status(502)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(e.to_string().into_bytes())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
         .setup(|app| {
             let app_data = app.path().app_data_dir()?;
             let db_path = app_data.join("hikari.db");
             let cache_dir = app_data.join("cache");
-            let _ = std::fs::create_dir_all(&cache_dir);
+            let manga_cache_dir = cache_dir.join("manga");
+            let _ = std::fs::create_dir_all(&manga_cache_dir);
             let _ = prune_disk_cache(&cache_dir, 150 * 1024 * 1024);
 
             let default_download_dir = app
@@ -46,6 +88,13 @@ pub fn run() {
             let settings = db.get_settings().unwrap_or_default();
             let shiki = ShikimoriClient::new().map_err(|e| e.to_string())?;
             let providers = ProviderRegistry::new().map_err(|e| e.to_string())?;
+            let manga_providers = MangaProviderRegistry::new().map_err(|e| e.to_string())?;
+            let manga_images = MangaImageProxy::new(manga_cache_dir).map_err(|e| e.to_string())?;
+            let manga_downloader = MangaDownloadManager::new(
+                db.clone(),
+                manga_images.clone(),
+                settings.max_concurrent_downloads as usize,
+            );
 
             let bundled_ffmpeg = app
                 .path()
@@ -65,6 +114,9 @@ pub fn run() {
                 db,
                 shiki,
                 providers,
+                manga_providers,
+                manga_images,
+                manga_downloader,
                 downloader,
                 default_download_dir,
             });
@@ -108,6 +160,22 @@ pub fn run() {
             commands::set_discord_presence,
             commands::clear_discord_presence,
             commands::open_external_url,
+            commands::fetch_manga_catalog,
+            commands::get_manga_details,
+            commands::get_manga_pages,
+            commands::save_reading_progress,
+            commands::get_reading_progress,
+            commands::list_manga_history,
+            commands::set_manga_favorite,
+            commands::list_manga_favorites,
+            commands::remove_manga_favorite,
+            commands::list_manga_providers,
+            commands::save_manga_provider,
+            commands::sync_shiki_manga_rate,
+            commands::start_manga_download,
+            commands::list_manga_downloads,
+            commands::cancel_manga_download,
+            commands::delete_manga_download,
         ])
         .on_window_event(|_window, _event| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -3,19 +3,22 @@
   import { api } from "../lib/api";
   import { getDict } from "../lib/i18n";
   import { isAndroidPlatform } from "../lib/player";
+  import { setTvModeOverride } from "../lib/tvNav";
   import { ACCENT_PRESETS, applyAccentPreset, getStoredAccent, type AccentId } from "../lib/theme";
   import { getDiscordRpcConfig, saveDiscordRpcConfig, type DiscordRpcConfig } from "../lib/discord";
   import type { AppSettings, ProviderConfig, ShikimoriAuthInfo } from "../lib/types";
 
   interface Props {
     settings: AppSettings;
+    tvMode?: boolean;
     onSettingsSaved: (s: AppSettings) => void;
   }
 
-  let { settings, onSettingsSaved }: Props = $props();
+  let { settings, tvMode = false, onSettingsSaved }: Props = $props();
 
   let localSettings = $state<AppSettings>(untrack(() => ({ ...settings })));
   let providers = $state<ProviderConfig[]>([]);
+  let mangaProviders = $state<ProviderConfig[]>([]);
   let shikiAuth = $state<ShikimoriAuthInfo | null>(null);
   let savedToast = $state<string | null>(null);
   let activeAccent = $state<AccentId>(getStoredAccent());
@@ -59,8 +62,13 @@
   let shikiAuthUrl = $state("");
 
   onMount(async () => {
-    const [p, auth] = await Promise.all([api.listProviders(), api.getShikiAuth()]);
+    const [p, mp, auth] = await Promise.all([
+      api.listProviders(),
+      api.listMangaProviders(),
+      api.getShikiAuth(),
+    ]);
     providers = p;
+    mangaProviders = mp;
     shikiAuth = auth;
   });
 
@@ -73,6 +81,12 @@
 
   async function saveProvider(p: ProviderConfig) {
     await api.saveProvider(p);
+    savedToast = `${p.displayName} ${t.providerSavedToast}`;
+    setTimeout(() => (savedToast = null), 2200);
+  }
+
+  async function saveMangaProvider(p: ProviderConfig) {
+    await api.saveMangaProvider(p);
     savedToast = `${p.displayName} ${t.providerSavedToast}`;
     setTimeout(() => (savedToast = null), 2200);
   }
@@ -124,22 +138,88 @@
   </section>
 
   <section class="panel">
+    <h3>{t.tvModeSection}</h3>
+    <label class="toggle">
+      <input
+        type="checkbox"
+        checked={tvMode}
+        onchange={(e) => setTvModeOverride((e.currentTarget as HTMLInputElement).checked)}
+      />
+      <span>{t.tvModeLabel}</span>
+    </label>
+    <div class="hint">{t.tvModeAutoNote}</div>
+  </section>
+
+  <section class="panel">
     <h3>{t.languageSection}</h3>
     <div class="grid-form">
-      <label>
-        <span>{t.uiLangLabel}</span>
-        <select class="inp" bind:value={localSettings.language} onchange={saveGeneral}>
-          <option value="ru">Русский</option>
-          <option value="en">English</option>
-        </select>
-      </label>
-      <label>
-        <span>{t.titleLangLabel}</span>
-        <select class="inp" bind:value={localSettings.titleLanguage} onchange={saveGeneral}>
-          <option value="ru">{t.titleLangRu}</option>
-          <option value="en">{t.titleLangEn}</option>
-        </select>
-      </label>
+      {#if tvMode}
+        <div class="tv-choice-group">
+          <span class="tv-choice-label">{t.uiLangLabel}</span>
+          <div class="row-gap">
+            <button
+              type="button"
+              class="pill {localSettings.language === 'ru' ? 'active' : ''}"
+              onclick={() => {
+                localSettings.language = "ru";
+                saveGeneral();
+              }}
+            >
+              Русский
+            </button>
+            <button
+              type="button"
+              class="pill {localSettings.language === 'en' ? 'active' : ''}"
+              onclick={() => {
+                localSettings.language = "en";
+                saveGeneral();
+              }}
+            >
+              English
+            </button>
+          </div>
+        </div>
+        <div class="tv-choice-group">
+          <span class="tv-choice-label">{t.titleLangLabel}</span>
+          <div class="row-gap">
+            <button
+              type="button"
+              class="pill {localSettings.titleLanguage === 'ru' ? 'active' : ''}"
+              onclick={() => {
+                localSettings.titleLanguage = "ru";
+                saveGeneral();
+              }}
+            >
+              {t.titleLangRu}
+            </button>
+            <button
+              type="button"
+              class="pill {localSettings.titleLanguage === 'en' ? 'active' : ''}"
+              onclick={() => {
+                localSettings.titleLanguage = "en";
+                saveGeneral();
+              }}
+            >
+              {t.titleLangEn}
+            </button>
+          </div>
+        </div>
+      {:else}
+        <label>
+          <span>{t.uiLangLabel}</span>
+          <select class="inp" bind:value={localSettings.language} onchange={saveGeneral}>
+            <option value="ru">Русский</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+        <label>
+          <span>{t.titleLangLabel}</span>
+          <select class="inp" bind:value={localSettings.titleLanguage} onchange={saveGeneral}>
+            <option value="ru">{t.titleLangRu}</option>
+            <option value="en">{t.titleLangEn}</option>
+          </select>
+        </label>
+      {/if}
     </div>
   </section>
 
@@ -180,6 +260,36 @@
     </div>
   </section>
 
+  {#if !tvMode}
+    <section class="panel">
+      <h3>{t.mangaProvidersSection}</h3>
+      <div class="providers">
+        {#each mangaProviders as p (p.providerId)}
+          <div class="prov-row">
+            <label class="toggle">
+              <input type="checkbox" bind:checked={p.enabled} onchange={() => saveMangaProvider(p)} />
+              <span>{p.displayName}</span>
+            </label>
+            <input
+              class="inp small"
+              type="number"
+              bind:value={p.priority}
+              onchange={() => saveMangaProvider(p)}
+              title={t.priorityTitle}
+            />
+            <input
+              class="inp"
+              type="text"
+              placeholder={t.mirrorPlaceholder}
+              bind:value={p.baseUrl}
+              onchange={() => saveMangaProvider(p)}
+            />
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
   <section class="panel">
     <h3>{t.playerRamSection}</h3>
     <div class="grid-form">
@@ -187,7 +297,7 @@
         <span>{t.ramBufferLabel}: {localSettings.mpvCacheMb} {t.mb}</span>
         <input type="range" min="32" max="256" step="16" bind:value={localSettings.mpvCacheMb} />
       </label>
-      {#if !isAndroidPlatform}
+      {#if !isAndroidPlatform && !tvMode}
         <label>
           <span>{t.hwdecLabel}</span>
           <select class="inp" bind:value={localSettings.hwdec}>
@@ -216,7 +326,7 @@
     </div>
   </section>
 
-  {#if !isAndroidPlatform}
+  {#if !isAndroidPlatform && !tvMode}
     <section class="panel">
       <h3>{t.discordSection}</h3>
       <div class="grid-form">
@@ -296,10 +406,16 @@
         <input class="inp" placeholder="Redirect URI" bind:value={shikiRedirectUri} />
         <div class="row-gap">
           <button class="btn sm" onclick={generateShikiLink}>{t.shikiGetLinkBtn}</button>
-          {#if shikiAuthUrl}
+          {#if shikiAuthUrl && !tvMode}
             <a class="link" href={shikiAuthUrl} target="_blank" rel="noreferrer">{t.shikiOpenAuth}</a>
           {/if}
         </div>
+        {#if shikiAuthUrl && tvMode}
+          <div class="tv-shiki-box">
+            <div class="hint">{t.tvShikiHint}</div>
+            <div class="tv-shiki-url">{shikiAuthUrl}</div>
+          </div>
+        {/if}
         <div class="row-gap">
           <input class="inp" placeholder={t.shikiCodePlaceholder} bind:value={shikiCode} />
           <button class="btn primary sm" onclick={connectShiki}>{t.connectBtn}</button>
@@ -542,5 +658,76 @@
   :global(html.is-android) .toggle {
     min-width: 0;
     flex: 1 1 auto;
+  }
+
+  .tv-choice-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tv-choice-label {
+    font-size: 14px;
+    color: var(--muted);
+  }
+
+  .tv-shiki-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border);
+  }
+
+  .tv-shiki-url {
+    font-size: 12.5px;
+    color: var(--accent-hover);
+    word-break: break-all;
+    user-select: text;
+  }
+
+  /* ================= Google TV Settings ================= */
+  :global(html.is-tv) h2 {
+    font-size: 24px;
+  }
+
+  :global(html.is-tv) h3 {
+    font-size: 18px;
+  }
+
+  :global(html.is-tv) .panel {
+    padding: 20px 24px;
+    border-radius: 14px;
+    gap: 14px;
+  }
+
+  :global(html.is-tv) .accent-chip {
+    min-height: 44px;
+    padding: 10px 16px;
+    font-size: 14.5px;
+  }
+
+  :global(html.is-tv) .toggle {
+    font-size: 15.5px;
+    gap: 12px;
+  }
+
+  :global(html.is-tv) input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+    accent-color: var(--accent);
+  }
+
+  :global(html.is-tv) .inp {
+    min-height: 46px;
+    padding: 10px 14px;
+    font-size: 15px;
+    border-radius: 10px;
+  }
+
+  :global(html.is-tv) .hint {
+    font-size: 14px;
   }
 </style>

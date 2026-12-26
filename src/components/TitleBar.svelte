@@ -2,16 +2,25 @@
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { getDict } from "../lib/i18n";
-  import type { Lang } from "../lib/types";
+  import type { Lang, MediaMode } from "../lib/types";
 
   interface Props {
     query: string;
     lang: Lang;
+    mediaMode: MediaMode;
+    onMediaModeChange: (mode: MediaMode) => void;
     onToggleLang: () => void;
     onSearchSubmit: (q: string) => void;
   }
 
-  let { query = $bindable(), lang, onToggleLang, onSearchSubmit }: Props = $props();
+  let {
+    query = $bindable(),
+    lang,
+    mediaMode,
+    onMediaModeChange,
+    onToggleLang,
+    onSearchSubmit,
+  }: Props = $props();
   let maximized = $state(false);
   const appWindow = getCurrentWindow();
   const t = $derived(getDict(lang));
@@ -39,6 +48,20 @@
   <div class="tb-left" data-tauri-drag-region>
     <img class="tb-icon" src="/icon.svg" alt="" data-tauri-drag-region />
     <span class="tb-title" data-tauri-drag-region>Hikari</span>
+    <div class="mode-switch">
+      <button
+        class="mode-btn {mediaMode === 'anime' ? 'active' : ''}"
+        onclick={() => onMediaModeChange("anime")}
+      >
+        {t.modeAnime}
+      </button>
+      <button
+        class="mode-btn {mediaMode === 'manga' ? 'active' : ''}"
+        onclick={() => onMediaModeChange("manga")}
+      >
+        {t.modeManga}
+      </button>
+    </div>
   </div>
 
   <form class="tb-search" onsubmit={submit}>
@@ -49,7 +72,7 @@
     <input
       type="text"
       bind:value={query}
-      placeholder={t.quickSearch}
+      placeholder={mediaMode === "manga" ? t.mangaQuickSearch : t.quickSearch}
     />
     {#if query}
       <button
@@ -127,6 +150,31 @@
     font-size: 14.5px;
     font-weight: 700;
     letter-spacing: 0.2px;
+  }
+
+  .mode-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    margin-left: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .mode-btn {
+    height: 22px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .mode-btn.active {
+    background: var(--accent);
+    color: #fff;
   }
 
   .tb-search {

@@ -4,6 +4,8 @@ Default permissions for hikari-player mobile plugin
 
 #### This default permission set includes the following:
 
+- `allow-get-device-info`
+- `allow-start-voice-search`
 - `allow-init-player`
 - `allow-load`
 - `allow-set-paused`
@@ -74,6 +76,32 @@ Enables the enter_pip command without any pre-configured scope.
 <td>
 
 Denies the enter_pip command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`hikari-player:allow-get-device-info`
+
+</td>
+<td>
+
+Enables the get_device_info command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`hikari-player:deny-get-device-info`
+
+</td>
+<td>
+
+Denies the get_device_info command without any pre-configured scope.
 
 </td>
 </tr>
@@ -334,6 +362,32 @@ Enables the set_volume command without any pre-configured scope.
 <td>
 
 Denies the set_volume command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`hikari-player:allow-start-voice-search`
+
+</td>
+<td>
+
+Enables the start_voice_search command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`hikari-player:deny-start-voice-search`
+
+</td>
+<td>
+
+Denies the start_voice_search command without any pre-configured scope.
 
 </td>
 </tr>

@@ -2,7 +2,12 @@ package com.hikari.player
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.app.UiModeManager
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.media.AudioAttributes
@@ -12,13 +17,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognizerIntent
 import android.util.Rational
 import android.view.Gravity
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.activity.result.ActivityResult
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
@@ -35,6 +43,8 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -86,10 +96,17 @@ class BrightnessArgs {
     var value: Float = -1f
 }
 
+@InvokeArg
+class VoiceSearchArgs {
+    var lang: String = "ru-RU"
+    var prompt: String = ""
+}
+
 @OptIn(UnstableApi::class)
 @TauriPlugin
 class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     private var player: ExoPlayer? = null
+    private var mediaSession: MediaSession? = null
     private var textureView: TextureView? = null
     private var backdropView: View? = null
     private var webViewRef: WebView? = null
@@ -110,6 +127,52 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         fun notifyPipChanged(inPip: Boolean) {
             activeInstance?.handlePipStateChanged(inPip)
         }
+
+        fun isPlayerActive(): Boolean {
+            return activeInstance?.player != null
+        }
+
+        fun dispatchMediaKey(action: String): Boolean {
+            val instance = activeInstance ?: return false
+            if (instance.player == null) return false
+            instance.emitMediaKey(action)
+            return true
+        }
+
+        fun dispatchVoiceSearchShortcut(): Boolean {
+            val instance = activeInstance ?: return false
+            if (instance.player != null) return false
+            instance.mainHandler.post {
+                instance.trigger("voiceSearchShortcut", JSObject())
+            }
+            return true
+        }
+    }
+
+    private fun isTvDevice(): Boolean {
+        val uiModeManager = activity.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTvUiMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val pm = activity.packageManager
+        val hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            pm.hasSystemFeature("android.hardware.type.television")
+        return isTvUiMode || hasLeanback
+    }
+
+    private fun setKeepScreenOn(keep: Boolean) {
+        if (keep) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        textureView?.keepScreenOn = keep
+    }
+
+    private fun emitMediaKey(action: String) {
+        mainHandler.post {
+            val ev = JSObject()
+            ev.put("action", action)
+            trigger("mediaKey", ev)
+        }
     }
 
     override fun load(webView: WebView) {
@@ -117,6 +180,62 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         webViewRef = webView
         activeInstance = this
         audioManager = activity.getSystemService(Activity.AUDIO_SERVICE) as? AudioManager
+        if (isTvDevice()) {
+            mainHandler.post {
+                webView.isFocusable = true
+                webView.isFocusableInTouchMode = true
+                webView.requestFocus()
+            }
+        }
+    }
+
+    @Command
+    fun getDeviceInfo(invoke: Invoke) {
+        val res = JSObject()
+        res.put("isTv", isTvDevice())
+        res.put("sdkInt", Build.VERSION.SDK_INT)
+        invoke.resolve(res)
+    }
+
+    @Command
+    fun startVoiceSearch(invoke: Invoke) {
+        val args = invoke.parseArgs(VoiceSearchArgs::class.java)
+        val localeTag = when {
+            args.lang.isBlank() -> "ru-RU"
+            args.lang.equals("ru", ignoreCase = true) -> "ru-RU"
+            args.lang.equals("en", ignoreCase = true) -> "en-US"
+            else -> args.lang
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (args.prompt.isNotBlank()) {
+                putExtra(RecognizerIntent.EXTRA_PROMPT, args.prompt)
+            }
+        }
+        try {
+            startActivityForResult(invoke, intent, "onVoiceSearchResult")
+        } catch (_: ActivityNotFoundException) {
+            invoke.reject("Voice search is not available on this device")
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "Failed to launch voice search")
+        }
+    }
+
+    @ActivityCallback
+    fun onVoiceSearchResult(invoke: Invoke, result: ActivityResult) {
+        val res = JSObject()
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            res.put("text", matches?.firstOrNull()?.trim() ?: "")
+            res.put("cancelled", false)
+        } else {
+            res.put("text", "")
+            res.put("cancelled", true)
+        }
+        invoke.resolve(res)
     }
 
     @Command
@@ -168,6 +287,7 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
                 if (args.startSec > 2.0) {
                     p.seekTo((args.startSec * 1000.0).toLong())
                 }
+                setKeepScreenOn(true)
                 p.prepare()
                 requestAudioFocus()
                 p.playWhenReady = true
@@ -230,7 +350,7 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     fun enterPip(invoke: Invoke) {
         val args = invoke.parseArgs(FlagArgs::class.java)
         mainHandler.post {
-            if (args.enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (!isTvDevice() && args.enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val params = buildPipParams(true)
                 if (params != null && activity.enterPictureInPictureMode(params)) {
                     handlePipStateChanged(true)
@@ -245,13 +365,18 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(FlagArgs::class.java)
         mainHandler.post {
             val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            val tvMode = isTvDevice()
             if (args.enabled) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (!tvMode) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
                 controller.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                if (!tvMode) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
             invoke.resolve()
@@ -262,9 +387,11 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     fun setBrightness(invoke: Invoke) {
         val args = invoke.parseArgs(BrightnessArgs::class.java)
         mainHandler.post {
-            val lp = activity.window.attributes
-            lp.screenBrightness = if (args.value < 0f) -1f else args.value.coerceIn(0.05f, 1.0f)
-            activity.window.attributes = lp
+            if (!isTvDevice()) {
+                val lp = activity.window.attributes
+                lp.screenBrightness = if (args.value < 0f) -1f else args.value.coerceIn(0.05f, 1.0f)
+                activity.window.attributes = lp
+            }
             invoke.resolve()
         }
     }
@@ -323,8 +450,13 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
         val blackBg = View(activity).apply {
             setBackgroundColor(Color.BLACK)
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-        val tv = TextureView(activity)
+        val tv = TextureView(activity).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
 
         val bgLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -340,6 +472,11 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         parent.addView(blackBg, webIndex, bgLp)
         parent.addView(tv, webIndex + 1, surfLp)
         webView.bringToFront()
+        if (isTvDevice()) {
+            webView.isFocusable = true
+            webView.isFocusableInTouchMode = true
+            webView.requestFocus()
+        }
 
         backdropView = blackBg
         textureView = tv
@@ -353,7 +490,8 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         parent.addOnLayoutChangeListener(layoutListener)
         parentLayoutListener = layoutListener
 
-        val targetBytes = cacheMb.coerceIn(16, 64) * 1024 * 1024
+        val maxCacheMb = if (isTvDevice()) 40 else 64
+        val targetBytes = cacheMb.coerceIn(16, maxCacheMb) * 1024 * 1024
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(12_000, 40_000, 1_500, 3_000)
             .setTargetBufferBytes(targetBytes)
@@ -375,6 +513,7 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
+                    setKeepScreenOn(false)
                     emitState(eof = true)
                 } else if (playbackState == Player.STATE_READY) {
                     val dur = if (exo.duration > 0) exo.duration / 1000.0 else null
@@ -383,14 +522,25 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                setKeepScreenOn(isPlaying)
                 emitState(paused = !isPlaying)
                 updateAutoPip(isPlaying)
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                setKeepScreenOn(false)
                 emitState(error = error.localizedMessage ?: error.errorCodeName)
             }
         })
+
+        mediaSession?.release()
+        mediaSession = try {
+            MediaSession.Builder(activity, exo)
+                .setId("hikari_player_${System.currentTimeMillis()}")
+                .build()
+        } catch (_: Exception) {
+            null
+        }
 
         player = exo
         startProgressLoop()
@@ -476,6 +626,7 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun updateAutoPip(playing: Boolean) {
+        if (isTvDevice()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             buildPipParams(playing)?.let { params ->
                 try {
@@ -511,7 +662,10 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun teardownPlayer() {
         stopProgressLoop()
+        setKeepScreenOn(false)
         updateAutoPip(false)
+        mediaSession?.release()
+        mediaSession = null
         player?.setVideoTextureView(null)
         player?.release()
         player = null
@@ -526,9 +680,14 @@ class HikariPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         webViewRef?.let { wv ->
             wv.visibility = View.VISIBLE
             wv.setBackgroundColor(Color.parseColor("#0c0e16"))
+            if (isTvDevice()) {
+                wv.requestFocus()
+            }
         }
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (!isTvDevice()) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
         controller.show(WindowInsetsCompat.Type.systemBars())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }

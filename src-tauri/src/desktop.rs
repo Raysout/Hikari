@@ -21,6 +21,7 @@ struct PipInner {
     prev_pos: Option<(i32, i32)>,
     prev_size: Option<(u32, u32)>,
     prev_maximized: bool,
+    prev_fullscreen: bool,
     pip_pos: Option<(i32, i32)>,
     pip_size: Option<(u32, u32)>,
 }
@@ -45,6 +46,11 @@ impl PipController {
         }
 
         if target {
+            let was_fullscreen = window.is_fullscreen().unwrap_or(false);
+            g.prev_fullscreen = was_fullscreen;
+            if was_fullscreen {
+                let _ = window.set_fullscreen(false);
+            }
             let was_max = window.is_maximized().unwrap_or(false);
             g.prev_maximized = was_max;
             if was_max {
@@ -89,6 +95,9 @@ impl PipController {
             }
             if g.prev_maximized {
                 let _ = window.maximize();
+            }
+            if g.prev_fullscreen {
+                let _ = window.set_fullscreen(true);
             }
             g.is_pip = false;
         }

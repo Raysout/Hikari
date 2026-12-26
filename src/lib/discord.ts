@@ -1,7 +1,7 @@
 import { api, type DiscordPresencePayload } from "./api";
 import { formatClock, pickAnimeTitle } from "./i18n";
 import { isAndroidPlatform } from "./player";
-import type { AnimeSummary, Lang } from "./types";
+import type { AnimeSummary, Lang, MangaSummary } from "./types";
 
 export interface DiscordRpcConfig {
   enabled: boolean;
@@ -398,5 +398,90 @@ export function syncDiscordWatching(params: {
     shikimoriId: params.anime.shikimoriId,
     titleEn: params.anime.titleEn,
     titleRu: params.anime.titleRu,
+  });
+}
+
+export function syncDiscordReading(params: {
+  manga: MangaSummary;
+  titleLang: Lang;
+  lang: Lang;
+  chapterLabel: string;
+  pageIndex: number;
+  totalPages: number;
+  providerName: string;
+}): void {
+  if (isAndroidPlatform) return;
+  lastReplayFn = () => syncDiscordReading(params);
+
+  const cfg = getDiscordRpcConfig();
+  if (!cfg.enabled || !cfg.clientId) {
+    void clearDiscordPresence();
+    return;
+  }
+
+  const en = params.lang === "en";
+  if (cfg.privacyHideTitle) {
+    const img = fallbackRpcImage(cfg);
+    const key = `read-private|${cfg.clientId}|${img ?? ""}|${en}`;
+    dispatchPayload(key, null, {
+      clientId: cfg.clientId,
+      details: en ? "Reading manga" : "Читает мангу",
+      state: "Hikari",
+      largeImageUrl: img,
+      largeText: "Hikari",
+      smallText: null,
+      startTimestampMs: null,
+      endTimestampMs: null,
+      buttonLabel: null,
+      buttonUrl: null,
+      watching: cfg.activityMode !== "playing",
+      showTitleInStatus: false,
+    });
+    return;
+  }
+
+  const title = pickAnimeTitle(params.manga, params.titleLang);
+  const chPart = en ? `Ch. ${params.chapterLabel}` : `Глава ${params.chapterLabel}`;
+  const pagePart =
+    params.totalPages > 0 ? ` (${params.pageIndex + 1}/${params.totalPages})` : "";
+  const state = `${chPart}${pagePart} · ${params.providerName}`;
+  const btn =
+    params.manga.shikimoriId && params.manga.shikimoriId > 0
+      ? {
+          label: en ? "View on Shikimori" : "Открыть на Shikimori",
+          url: `https://shikimori.one/mangas/${params.manga.shikimoriId}`,
+        }
+      : { label: null, url: null };
+
+  const img = sanitizeRpcImage(params.manga.posterUrl, cfg);
+  const key = [
+    "read",
+    cfg.clientId,
+    img ?? "",
+    cfg.activityMode,
+    params.manga.mangaKey,
+    params.chapterLabel,
+    params.pageIndex,
+    params.providerName,
+    en,
+  ].join("|");
+
+  dispatchPayload(key, null, {
+    clientId: cfg.clientId,
+    details: title,
+    state,
+    largeImageUrl: img,
+    largeText: title,
+    smallText: en ? "Reading" : "Читает",
+    startTimestampMs: null,
+    endTimestampMs: null,
+    buttonLabel: btn.label,
+    buttonUrl: btn.url,
+    watching: cfg.activityMode !== "playing",
+    showTitleInStatus: true,
+    malId: params.manga.malId,
+    shikimoriId: params.manga.shikimoriId,
+    titleEn: params.manga.titleEn,
+    titleRu: params.manga.titleRu,
   });
 }

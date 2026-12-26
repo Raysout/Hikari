@@ -3,7 +3,17 @@
   import { onBackButtonPress } from "@tauri-apps/api/app";
   import { api } from "./lib/api";
   import { getDict } from "./lib/i18n";
-  import { isAndroidPlatform } from "./lib/player";
+  import { isAndroidPlatform, listenVoiceSearchShortcut } from "./lib/player";
+  import {
+    focusElement,
+    focusFirstInScope,
+    initTvMode,
+    restoreFocusBookmark,
+    saveFocusBookmark,
+    setTvBackHandler,
+    startTvNavigation,
+    subscribeTvMode,
+  } from "./lib/tvNav";
   import { syncDiscordBrowsing } from "./lib/discord";
   import {
     applyAccentPreset,
@@ -15,11 +25,19 @@
     AnimeDetails,
     AnimeSummary,
     AppSettings,
+    ChapterInfo,
     DownloadTask,
     EpisodeInfo,
     HistoryEntry,
     Lang,
+    MangaDetails,
+    MangaDownloadTask,
+    MangaHistoryEntry,
+    MangaProviderSourceMatch,
+    MangaSummary,
+    MediaMode,
     ProviderSourceMatch,
+    ReadingMode,
     StreamOption,
     VoiceoverOption,
   } from "./lib/types";
@@ -30,10 +48,20 @@
   import DownloadsView from "./components/DownloadsView.svelte";
   import HistoryFavoritesView from "./components/HistoryFavoritesView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
+  import MangaCatalogView from "./components/MangaCatalogView.svelte";
+  import MangaDetailsModal from "./components/MangaDetailsModal.svelte";
+  import MangaReaderOverlay from "./components/MangaReaderOverlay.svelte";
+  import MangaLibraryView from "./components/MangaLibraryView.svelte";
+  import MangaDownloadsView from "./components/MangaDownloadsView.svelte";
 
   type Tab = "catalog" | "history" | "favorites" | "downloads" | "settings";
 
+  let mediaMode = $state<MediaMode>("anime");
+  let tvMode = $state(false);
+  let tvExitHint = $state(false);
+  let tvExitTimer: number | null = null;
   let tab = $state<Tab>("catalog");
+  const isPhoneLayout = $derived(isAndroidPlatform && !tvMode);
   let sidebarCollapsed = $state<boolean>(getSidebarCollapsed());
   let catalogItems = $state<AnimeSummary[]>([]);
   let catalogLoading = $state(true);
@@ -75,7 +103,35 @@
     startSec: number;
   } | null>(null);
 
+  // Manga state
+  let mangaItems = $state<MangaSummary[]>([]);
+  let mangaLoading = $state(false);
+  let mangaLoadingMore = $state(false);
+  let mangaHasMore = $state(true);
+  let mangaError = $state<string | null>(null);
+  let mangaQuery = $state("");
+  let mangaOrder = $state("popularity");
+  let mangaSourceMode = $state<"shikimori" | "providers">("providers");
+  let mangaPage = $state(1);
+  let mangaReqId = 0;
+  let mangaHistory = $state<MangaHistoryEntry[]>([]);
+  let mangaFavoriteKeys = $state<Set<string>>(new Set());
+  let selectedManga = $state<MangaSummary | null>(null);
+  let activeReader = $state<{
+    details: MangaDetails;
+    source: MangaProviderSourceMatch;
+    chapters: ChapterInfo[];
+    chapter: ChapterInfo;
+    startPage: number;
+    readingMode: ReadingMode;
+  } | null>(null);
+
   let unlistenDownloads: (() => void) | null = null;
+  let unlistenMangaDownloads: (() => void) | null = null;
+  let stopTvNav: (() => void) | null = null;
+  let unsubTvMode: (() => void) | null = null;
+  let unlistenVoiceShortcut: (() => void) | null = null;
+  let mangaDownloads = $state<MangaDownloadTask[]>([]);
 
   function handleGlobalLinkClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
@@ -205,6 +261,165 @@
     favoriteKeys = next;
   }
 
+  async function loadMangaCatalog(
+    q = mangaQuery,
+    ord = mangaOrder,
+    pg = 1,
+    mode: "shikimori" | "providers" = mangaSourceMode,
+  ) {
+    const reqId = ++mangaReqId;
+    mangaLoading = true;
+    mangaLoadingMore = false;
+    mangaError = null;
+    mangaHasMore = true;
+    mangaPage = pg;
+    try {
+      const items = await api.fetchMangaCatalog({
+        query: q,
+        order: ord,
+        page: pg,
+        sourceMode: mode,
+      });
+      if (reqId !== mangaReqId) return;
+      mangaItems = items;
+      if (items.length === 0) {
+        mangaHasMore = false;
+      }
+    } catch (e) {
+      if (reqId !== mangaReqId) return;
+      mangaError = String(e);
+      mangaHasMore = false;
+    } finally {
+      if (reqId === mangaReqId) {
+        mangaLoading = false;
+      }
+    }
+  }
+
+  async function loadMoreMangaCatalog() {
+    if (mangaLoading || mangaLoadingMore || !mangaHasMore) return;
+    const reqId = mangaReqId;
+    const nextPage = mangaPage + 1;
+    mangaLoadingMore = true;
+    mangaError = null;
+    try {
+      const batch = await api.fetchMangaCatalog({
+        query: mangaQuery,
+        order: mangaOrder,
+        page: nextPage,
+        sourceMode: mangaSourceMode,
+      });
+      if (reqId !== mangaReqId) return;
+      const existing = new Set(mangaItems.map((m) => m.mangaKey));
+      const fresh = batch.filter((m) => !existing.has(m.mangaKey));
+      if (batch.length === 0 || fresh.length === 0) {
+        mangaHasMore = false;
+      } else {
+        mangaItems = [...mangaItems, ...fresh];
+        mangaPage = nextPage;
+      }
+    } catch (e) {
+      if (reqId !== mangaReqId) return;
+      mangaError = String(e);
+    } finally {
+      if (reqId === mangaReqId) {
+        mangaLoadingMore = false;
+      }
+    }
+  }
+
+  async function refreshMangaLibraryState() {
+    const [hist, favs, dls] = await Promise.all([
+      api.listMangaHistory(12).catch(() => []),
+      api.listMangaFavorites().catch(() => []),
+      api.listMangaDownloads().catch(() => []),
+    ]);
+    mangaHistory = hist;
+    mangaFavoriteKeys = new Set(favs.map((f) => f.mangaKey));
+    mangaDownloads = dls;
+  }
+
+  async function refreshMangaDownloads() {
+    mangaDownloads = await api.listMangaDownloads().catch(() => []);
+  }
+
+  function readOfflineMangaTask(task: MangaDownloadTask) {
+    const ch: ChapterInfo = {
+      id: task.id,
+      volume: null,
+      chapter: task.chapterNum,
+      chapterLabel: task.chapterLabel,
+      title: task.chapterTitle,
+      language: task.language,
+      scanlationGroup: null,
+      pagesCount: task.pagesTotal,
+      publishedAt: null,
+      chapterRef: task.chapterRef,
+    };
+    const src: MangaProviderSourceMatch = {
+      providerId: task.providerId,
+      providerName: task.providerId,
+      providerMangaId: task.mangaKey,
+      title: task.mangaTitle,
+      chapters: [ch],
+    };
+    const det: MangaDetails = {
+      summary: {
+        mangaKey: task.mangaKey,
+        shikimoriId: null,
+        malId: null,
+        titleRu: task.mangaTitle,
+        titleEn: null,
+        kind: null,
+        status: null,
+        year: null,
+        chaptersTotal: null,
+        volumesTotal: null,
+        score: null,
+        posterUrl: null,
+        genres: [],
+        sourceHint: null,
+      },
+      synopsis: null,
+      sources: [src],
+    };
+    activeReader = {
+      details: det,
+      source: src,
+      chapters: [ch],
+      chapter: ch,
+      startPage: 0,
+      readingMode: "webtoon",
+    };
+  }
+
+  async function toggleQuickMangaFavorite(manga: MangaSummary) {
+    const next = new Set(mangaFavoriteKeys);
+    if (next.has(manga.mangaKey)) {
+      await api.removeMangaFavorite(manga.mangaKey);
+      next.delete(manga.mangaKey);
+    } else {
+      await api.setMangaFavorite({
+        mangaKey: manga.mangaKey,
+        listStatus: "reading",
+        readChapters: 0,
+      });
+      next.add(manga.mangaKey);
+    }
+    mangaFavoriteKeys = next;
+  }
+
+  function switchMediaMode(mode: MediaMode) {
+    if (mediaMode === mode) return;
+    mediaMode = mode;
+    if (mode === "manga") {
+      void refreshMangaLibraryState();
+      if (mangaItems.length === 0 && !mangaLoading) {
+        void loadMangaCatalog();
+      }
+    }
+  }
+
   async function handleDownloadFromPlayer(
     stream: StreamOption,
     ep: EpisodeInfo,
@@ -280,11 +495,89 @@
     };
   }
 
+  function openAnimeDetails(anime: AnimeSummary) {
+    if (tvMode) saveFocusBookmark("catalog");
+    selectedAnime = anime;
+  }
+
+  function closeAnimeDetails() {
+    selectedAnime = null;
+    refreshLibraryState();
+    if (tvMode) {
+      window.setTimeout(() => {
+        if (!restoreFocusBookmark("catalog")) {
+          focusFirstInScope(".content");
+        }
+      }, 30);
+    }
+  }
+
+  function handleBackNavigation() {
+    if (activePlayer || activeReader) {
+      window.dispatchEvent(new CustomEvent("hikari-android-back"));
+      return;
+    }
+    if (selectedAnime) {
+      closeAnimeDetails();
+      return;
+    }
+    if (selectedManga) {
+      selectedManga = null;
+      refreshMangaLibraryState();
+      return;
+    }
+    if (tab !== "catalog") {
+      tab = "catalog";
+      if (tvMode) {
+        window.setTimeout(() => focusFirstInScope(".content"), 40);
+      }
+      return;
+    }
+    if (tvMode) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inSidebar = Boolean(activeEl?.closest(".sidebar"));
+      if (!inSidebar) {
+        const activeNav = document.querySelector<HTMLElement>(".sidebar .nav-btn.active");
+        if (activeNav) {
+          focusElement(activeNav);
+          return;
+        }
+      }
+      if (!tvExitHint) {
+        tvExitHint = true;
+        if (tvExitTimer) window.clearTimeout(tvExitTimer);
+        tvExitTimer = window.setTimeout(() => {
+          tvExitHint = false;
+        }, 2500);
+      }
+    }
+  }
+
   onMount(async () => {
     document.addEventListener("click", handleGlobalLinkClick);
     applyAccentPreset(getStoredAccent(), false);
+
+    unsubTvMode = subscribeTvMode((enabled) => {
+      tvMode = enabled;
+      if (enabled && mediaMode === "manga") {
+        mediaMode = "anime";
+        selectedManga = null;
+        activeReader = null;
+      }
+    });
+    stopTvNav = startTvNavigation();
+    setTvBackHandler(handleBackNavigation);
+    await initTvMode();
+
     settings = await api.getSettings().catch(() => settings);
     await Promise.all([loadCatalog(), refreshDownloads(), refreshLibraryState()]);
+    if (tvMode) {
+      window.setTimeout(() => {
+        if (!focusFirstInScope(".content")) {
+          focusFirstInScope(".sidebar");
+        }
+      }, 80);
+    }
     unlistenDownloads = await api.onDownloadProgress((task) => {
       const idx = downloads.findIndex((d) => d.id === task.id);
       if (idx >= 0) {
@@ -293,15 +586,43 @@
         downloads = [task, ...downloads];
       }
     });
+    unlistenMangaDownloads = await api.onMangaDownloadProgress((task) => {
+      const idx = mangaDownloads.findIndex((d) => d.id === task.id);
+      if (idx >= 0) {
+        mangaDownloads[idx] = task;
+      } else {
+        mangaDownloads = [task, ...mangaDownloads];
+      }
+    });
+    unlistenVoiceShortcut = await listenVoiceSearchShortcut(() => {
+      if (activePlayer || activeReader) return;
+      selectedAnime = null;
+      tab = "catalog";
+      window.setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("hikari-voice-search"));
+      }, 60);
+    });
   });
 
   onDestroy(() => {
     document.removeEventListener("click", handleGlobalLinkClick);
     unlistenDownloads?.();
+    unlistenMangaDownloads?.();
+    unlistenVoiceShortcut?.();
+    stopTvNav?.();
+    unsubTvMode?.();
+    setTvBackHandler(null);
+    if (tvExitTimer) window.clearTimeout(tvExitTimer);
   });
 
   const shouldInterceptBack = $derived(
-    isAndroidPlatform && (activePlayer !== null || selectedAnime !== null || tab !== "catalog"),
+    isAndroidPlatform &&
+      (activePlayer !== null ||
+        activeReader !== null ||
+        selectedAnime !== null ||
+        selectedManga !== null ||
+        tab !== "catalog" ||
+        (tvMode && !tvExitHint)),
   );
 
   $effect(() => {
@@ -309,14 +630,7 @@
     let active = true;
     let listener: { unregister: () => Promise<void> } | null = null;
     onBackButtonPress(() => {
-      if (activePlayer) {
-        window.dispatchEvent(new CustomEvent("hikari-android-back"));
-      } else if (selectedAnime) {
-        selectedAnime = null;
-        refreshLibraryState();
-      } else if (tab !== "catalog") {
-        tab = "catalog";
-      }
+      handleBackNavigation();
     })
       .then((l) => {
         if (!active) {
@@ -354,12 +668,14 @@
   });
 
   const activeDownloadsCount = $derived(
-    downloads.filter((d) => d.status === "downloading" || d.status === "queued").length,
+    mediaMode === "manga"
+      ? mangaDownloads.filter((d) => d.status === "downloading" || d.status === "queued").length
+      : downloads.filter((d) => d.status === "downloading" || d.status === "queued").length,
   );
 
   $effect(() => {
-    if (!isAndroidPlatform && !activePlayer && !selectedAnime) {
-      syncDiscordBrowsing(tab, query, lang);
+    if (!isAndroidPlatform && !activePlayer && !activeReader && !selectedAnime && !selectedManga) {
+      syncDiscordBrowsing(tab, mediaMode === "manga" ? mangaQuery : query, lang);
     }
   });
 </script>
@@ -373,30 +689,74 @@
     initialQuality={activePlayer.preferredQuality}
     startSec={activePlayer.startSec}
     {settings}
+    {tvMode}
     onClose={() => {
       activePlayer = null;
       refreshLibraryState();
+      if (tvMode) {
+        window.setTimeout(() => {
+          if (!restoreFocusBookmark("catalog")) {
+            focusFirstInScope(".content");
+          }
+        }, 50);
+      }
     }}
     onDownloadCurrent={handleDownloadFromPlayer}
   />
+{:else if activeReader && !tvMode}
+  <MangaReaderOverlay
+    details={activeReader.details}
+    source={activeReader.source}
+    chapters={activeReader.chapters}
+    initialChapter={activeReader.chapter}
+    startPage={activeReader.startPage}
+    initialMode={activeReader.readingMode}
+    {lang}
+    {titleLang}
+    onClose={() => {
+      activeReader = null;
+      refreshMangaLibraryState();
+    }}
+  />
 {:else}
-  <div class="app-frame {isAndroidPlatform ? 'is-mobile' : ''}">
-    {#if !isAndroidPlatform}
+  <div class="app-frame {isPhoneLayout ? 'is-mobile' : ''} {tvMode ? 'is-tv-frame' : ''}">
+    {#if !isAndroidPlatform && !tvMode}
       <TitleBar
-        bind:query
+        query={mediaMode === "manga" ? mangaQuery : query}
         {lang}
+        {mediaMode}
+        onMediaModeChange={switchMediaMode}
         onToggleLang={toggleQuickLang}
         onSearchSubmit={(q) => {
           tab = "catalog";
-          loadCatalog(q, order, 1, sourceMode);
+          if (mediaMode === "manga") {
+            mangaQuery = q;
+            loadMangaCatalog(q, mangaOrder, 1, mangaSourceMode);
+          } else {
+            query = q;
+            loadCatalog(q, order, 1, sourceMode);
+          }
         }}
       />
-    {:else}
+    {:else if isPhoneLayout}
       <header class="mobile-header">
         <div class="mh-brand">
           <img class="mh-icon" src="/icon.svg" alt="" />
           <span>Hikari</span>
-          <span class="mh-tab">{activeTabTitle}</span>
+          <div class="mh-mode">
+            <button
+              class={mediaMode === "anime" ? "active" : ""}
+              onclick={() => switchMediaMode("anime")}
+            >
+              {t.modeAnime}
+            </button>
+            <button
+              class={mediaMode === "manga" ? "active" : ""}
+              onclick={() => switchMediaMode("manga")}
+            >
+              {t.modeManga}
+            </button>
+          </div>
         </div>
         <button class="mh-lang" onclick={toggleQuickLang}>
           <span class={lang === "ru" ? "active" : ""}>RU</span>
@@ -407,7 +767,16 @@
     {/if}
 
     <div class="shell">
-      <aside class="sidebar {!isAndroidPlatform && sidebarCollapsed ? 'collapsed' : ''}">
+      <aside class="sidebar {!isAndroidPlatform && !tvMode && sidebarCollapsed ? 'collapsed' : ''}">
+        {#if tvMode}
+          <div class="tv-brand">
+            <img class="tv-brand-icon" src="/icon.svg" alt="" />
+            <div class="tv-brand-meta">
+              <span class="tv-brand-name">Hikari</span>
+              <span class="tv-brand-tag">Google TV</span>
+            </div>
+          </div>
+        {/if}
         <nav>
           <button
             class="nav-btn {tab === 'catalog' ? 'active' : ''}"
@@ -483,7 +852,13 @@
           </button>
         </nav>
 
-        {#if !isAndroidPlatform}
+        {#if tvMode}
+          <button class="tv-lang-btn" onclick={toggleQuickLang}>
+            <span class={lang === "ru" ? "active" : ""}>RU</span>
+            <span class="sep">/</span>
+            <span class={lang === "en" ? "active" : ""}>EN</span>
+          </button>
+        {:else if !isAndroidPlatform}
           <button
             class="collapse-btn"
             onclick={toggleSidebar}
@@ -503,43 +878,87 @@
 
       <main class="content">
         {#if tab === "catalog"}
-          <CatalogView
-            items={catalogItems}
-            history={historyEntries}
-            {favoriteKeys}
-            {lang}
-            {titleLang}
-            loading={catalogLoading}
-            loadingMore={catalogLoadingMore}
-            hasMore={catalogHasMore}
-            error={catalogError}
-            bind:query
-            bind:order
-            bind:sourceMode
-            onSearch={loadCatalog}
-            onLoadMore={loadMoreCatalog}
-            onSelect={(a) => (selectedAnime = a)}
-            onToggleFavorite={toggleQuickFavorite}
-          />
+          {#if mediaMode === "manga" && !tvMode}
+            <MangaCatalogView
+              items={mangaItems}
+              history={mangaHistory}
+              favoriteKeys={mangaFavoriteKeys}
+              {lang}
+              {titleLang}
+              loading={mangaLoading}
+              loadingMore={mangaLoadingMore}
+              hasMore={mangaHasMore}
+              error={mangaError}
+              bind:query={mangaQuery}
+              bind:order={mangaOrder}
+              bind:sourceMode={mangaSourceMode}
+              onSearch={loadMangaCatalog}
+              onLoadMore={loadMoreMangaCatalog}
+              onSelect={(m) => (selectedManga = m)}
+              onToggleFavorite={toggleQuickMangaFavorite}
+            />
+          {:else}
+            <CatalogView
+              items={catalogItems}
+              history={historyEntries}
+              {favoriteKeys}
+              {lang}
+              {titleLang}
+              {tvMode}
+              loading={catalogLoading}
+              loadingMore={catalogLoadingMore}
+              hasMore={catalogHasMore}
+              error={catalogError}
+              bind:query
+              bind:order
+              bind:sourceMode
+              onSearch={loadCatalog}
+              onLoadMore={loadMoreCatalog}
+              onSelect={openAnimeDetails}
+              onToggleFavorite={toggleQuickFavorite}
+            />
+          {/if}
         {:else if tab === "history" || tab === "favorites"}
-          <HistoryFavoritesView
-            mode={tab}
-            {lang}
-            {titleLang}
-            onOpenAnime={(a) => (selectedAnime = a)}
-          />
+          {#if mediaMode === "manga" && !tvMode}
+            <MangaLibraryView
+              mode={tab}
+              {lang}
+              {titleLang}
+              onOpenManga={(m) => (selectedManga = m)}
+            />
+          {:else}
+            <HistoryFavoritesView
+              mode={tab}
+              {lang}
+              {titleLang}
+              onOpenAnime={openAnimeDetails}
+            />
+          {/if}
         {:else if tab === "downloads"}
-          <DownloadsView
-            {downloads}
-            {lang}
-            onRefresh={refreshDownloads}
-            onPlayOffline={playOfflineTask}
-          />
+          {#if mediaMode === "manga" && !tvMode}
+            <MangaDownloadsView
+              downloads={mangaDownloads}
+              {lang}
+              onRefresh={refreshMangaDownloads}
+              onReadOffline={readOfflineMangaTask}
+            />
+          {:else}
+            <DownloadsView
+              {downloads}
+              {lang}
+              onRefresh={refreshDownloads}
+              onPlayOffline={playOfflineTask}
+            />
+          {/if}
         {:else}
-          <SettingsView {settings} onSettingsSaved={(s) => (settings = s)} />
+          <SettingsView {settings} {tvMode} onSettingsSaved={(s) => (settings = s)} />
         {/if}
       </main>
     </div>
+
+    {#if tvExitHint}
+      <div class="tv-exit-toast">{t.tvExitToast}</div>
+    {/if}
   </div>
 
   {#if selectedAnime}
@@ -547,15 +966,30 @@
       anime={selectedAnime}
       {lang}
       {titleLang}
-      onClose={() => {
-        selectedAnime = null;
-        refreshLibraryState();
-      }}
+      {tvMode}
+      onClose={closeAnimeDetails}
       onPlay={(ctx) => {
         selectedAnime = null;
         activePlayer = ctx;
       }}
       onDownloadQueued={refreshDownloads}
+    />
+  {/if}
+
+  {#if selectedManga}
+    <MangaDetailsModal
+      manga={selectedManga}
+      {lang}
+      {titleLang}
+      onClose={() => {
+        selectedManga = null;
+        refreshMangaLibraryState();
+      }}
+      onRead={(ctx) => {
+        selectedManga = null;
+        activeReader = ctx;
+      }}
+      onDownloadQueued={refreshMangaDownloads}
     />
   {/if}
 {/if}
@@ -747,16 +1181,6 @@
       font-size: 16px;
     }
 
-    .mh-tab {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--muted);
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-    }
-
     .mh-icon {
       width: 20px;
       height: 20px;
@@ -864,16 +1288,6 @@
     font-size: 16px;
   }
 
-  .app-frame.is-mobile .mh-tab {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--muted);
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-  }
-
   .app-frame.is-mobile .mh-icon {
     width: 20px;
     height: 20px;
@@ -957,5 +1371,143 @@
   .app-frame.is-mobile .content {
     flex: 1;
     min-height: 0;
+  }
+
+  .mh-mode {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    margin-left: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .mh-mode button {
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .mh-mode button.active {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  /* ================= Google TV Sidebar & Frame ================= */
+  .app-frame.is-tv-frame {
+    border: none;
+  }
+
+  .app-frame.is-tv-frame .sidebar {
+    width: 176px;
+    padding: 18px 10px 18px 16px;
+    gap: 12px;
+    justify-content: flex-start;
+  }
+
+  .tv-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 2px 4px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tv-brand-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.45);
+    flex-shrink: 0;
+  }
+
+  .tv-brand-meta {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.1;
+  }
+
+  .tv-brand-name {
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0.2px;
+  }
+
+  .tv-brand-tag {
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--accent-hover);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+
+  .app-frame.is-tv-frame nav {
+    gap: 5px;
+    flex: 1;
+  }
+
+  .app-frame.is-tv-frame .nav-btn {
+    min-height: 40px;
+    padding: 8px 11px;
+    font-size: 14.5px;
+    font-weight: 600;
+    border-radius: 10px;
+  }
+
+  .app-frame.is-tv-frame .nav-label {
+    gap: 10px;
+  }
+
+  .app-frame.is-tv-frame .nav-label svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .app-frame.is-tv-frame .badge {
+    font-size: 11px;
+    padding: 1px 7px;
+  }
+
+  .tv-lang-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+
+  .tv-lang-btn .active {
+    color: var(--accent-hover);
+  }
+
+  .tv-lang-btn .sep {
+    opacity: 0.4;
+  }
+
+  .tv-exit-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 36px;
+    transform: translateX(-50%);
+    z-index: 95;
+    padding: 12px 22px;
+    border-radius: 999px;
+    background: rgba(12, 14, 22, 0.94);
+    border: 2px solid var(--accent);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 600;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
   }
 </style>

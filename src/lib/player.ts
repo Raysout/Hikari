@@ -21,14 +21,136 @@ interface AndroidPipEvent {
   isPip: boolean;
 }
 
+export type RemoteMediaKeyAction =
+  | "play_pause"
+  | "play"
+  | "pause"
+  | "ff"
+  | "rw"
+  | "next"
+  | "prev"
+  | "stop"
+  | "menu";
+
+interface AndroidMediaKeyEvent {
+  action: RemoteMediaKeyAction;
+}
+
+export interface AndroidDeviceInfo {
+  isTv: boolean;
+  sdkInt: number;
+}
+
+export async function getAndroidDeviceInfo(): Promise<AndroidDeviceInfo | null> {
+  if (!isAndroidPlatform) return null;
+  try {
+    return await invoke<AndroidDeviceInfo>("plugin:hikari-player|get_device_info");
+  } catch {
+    return null;
+  }
+}
+
+export interface VoiceSearchResult {
+  text: string;
+  cancelled: boolean;
+}
+
+export async function startVoiceSearch(
+  lang: string,
+  prompt = "",
+): Promise<VoiceSearchResult> {
+  if (isAndroidPlatform) {
+    return await invoke<VoiceSearchResult>("plugin:hikari-player|start_voice_search", {
+      args: { lang, prompt },
+    });
+  }
+
+  // Fallback for Desktop / Browser (Web Speech API)
+  const w = window as unknown as {
+    SpeechRecognition?: new () => {
+      lang: string;
+      interimResults: boolean;
+      maxAlternatives: number;
+      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+      onerror: ((ev: { error: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+    };
+    webkitSpeechRecognition?: new () => {
+      lang: string;
+      interimResults: boolean;
+      maxAlternatives: number;
+      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+      onerror: ((ev: { error: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+    };
+  };
+  const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+  if (!Ctor) {
+    throw new Error("Voice recognition is not supported on this device");
+  }
+
+  return await new Promise<VoiceSearchResult>((resolve, reject) => {
+    const rec = new Ctor();
+    rec.lang = lang === "en" ? "en-US" : "ru-RU";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    let settled = false;
+    rec.onresult = (ev) => {
+      settled = true;
+      const text = ev.results?.[0]?.[0]?.transcript?.trim() ?? "";
+      resolve({ text, cancelled: text.length === 0 });
+    };
+    rec.onerror = (ev) => {
+      if (settled) return;
+      settled = true;
+      if (ev.error === "aborted" || ev.error === "no-speech") {
+        resolve({ text: "", cancelled: true });
+      } else {
+        reject(new Error(ev.error || "Voice recognition failed"));
+      }
+    };
+    rec.onend = () => {
+      if (!settled) {
+        settled = true;
+        resolve({ text: "", cancelled: true });
+      }
+    };
+    rec.start();
+  });
+}
+
+export async function listenVoiceSearchShortcut(
+  cb: () => void,
+): Promise<(() => void) | null> {
+  if (!isAndroidPlatform) return null;
+  try {
+    const listener = await addPluginListener("hikari-player", "voiceSearchShortcut", () => {
+      cb();
+    });
+    return () => {
+      void listener.unregister().catch(() => {});
+    };
+  } catch {
+    return null;
+  }
+}
+
 class UnifiedPlayerController {
   private androidInitialized = false;
   private stateListener: PluginListener | null = null;
   private pipListener: PluginListener | null = null;
+  private mediaKeyListener: PluginListener | null = null;
   private onAndroidPipChange: ((isPip: boolean) => void) | null = null;
+  private onRemoteMediaKey: ((action: RemoteMediaKeyAction) => void) | null = null;
 
   setPipListener(cb: ((isPip: boolean) => void) | null) {
     this.onAndroidPipChange = cb;
+  }
+
+  setMediaKeyListener(cb: ((action: RemoteMediaKeyAction) => void) | null) {
+    this.onRemoteMediaKey = cb;
   }
 
   async ensureInit(settings: AppSettings, cbs: MpvStateCallbacks): Promise<void> {
@@ -58,6 +180,14 @@ class UnifiedPlayerController {
       "pip",
       (ev) => {
         this.onAndroidPipChange?.(Boolean(ev.isPip));
+      },
+    );
+
+    this.mediaKeyListener = await addPluginListener<AndroidMediaKeyEvent>(
+      "hikari-player",
+      "mediaKey",
+      (ev) => {
+        if (ev?.action) this.onRemoteMediaKey?.(ev.action);
       },
     );
 
@@ -148,8 +278,10 @@ class UnifiedPlayerController {
     if (!this.androidInitialized) return;
     await this.stateListener?.unregister().catch(() => {});
     await this.pipListener?.unregister().catch(() => {});
+    await this.mediaKeyListener?.unregister().catch(() => {});
     this.stateListener = null;
     this.pipListener = null;
+    this.mediaKeyListener = null;
     await invoke("plugin:hikari-player|destroy_player").catch(() => {});
     this.androidInitialized = false;
   }

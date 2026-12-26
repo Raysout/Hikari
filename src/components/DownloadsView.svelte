@@ -32,14 +32,14 @@
 <div class="page-view downloads-view">
   <div class="head">
     <h2>{t.downloadsTitle}</h2>
-    <button class="btn sm" onclick={onRefresh}>{t.refreshBtn}</button>
+    <button class="btn sm" data-tv-autofocus={downloads.length === 0 ? "" : undefined} onclick={onRefresh}>{t.refreshBtn}</button>
   </div>
 
   {#if downloads.length === 0}
     <div class="empty">{t.downloadsEmpty}</div>
   {:else}
     <div class="list">
-      {#each downloads as d (d.id)}
+      {#each downloads as d, idx (d.id)}
         <div class="row">
           <div class="meta">
             <div class="title">{d.animeTitle} · {t.episodeWord} {d.episodeNum}</div>
@@ -56,7 +56,13 @@
 
           <div class="actions">
             {#if d.status === "completed"}
-              <button class="btn primary sm" onclick={() => onPlayOffline(d)}>{t.watchBtn}</button>
+              <button
+                class="btn primary sm"
+                data-tv-autofocus={idx === 0 ? "" : undefined}
+                onclick={() => onPlayOffline(d)}
+              >
+                {t.watchBtn}
+              </button>
               <button class="btn sm" onclick={() => deleteTask(d.id, true)} title={t.deleteFileTitle}>
                 🗑
               </button>
@@ -182,5 +188,34 @@
   :global(html.is-android) .actions {
     width: 100%;
     justify-content: flex-end;
+  }
+
+  /* ================= Google TV Downloads ================= */
+  :global(html.is-tv) h2 {
+    font-size: 24px;
+  }
+
+  :global(html.is-tv) .list {
+    gap: 14px;
+  }
+
+  :global(html.is-tv) .row {
+    flex-wrap: nowrap;
+    padding: 16px 20px;
+    gap: 18px;
+    border-radius: 14px;
+  }
+
+  :global(html.is-tv) .actions {
+    width: auto;
+    gap: 10px;
+  }
+
+  :global(html.is-tv) .title {
+    font-size: 17px;
+  }
+
+  :global(html.is-tv) .sub {
+    font-size: 14px;
   }
 </style>

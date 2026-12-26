@@ -7,12 +7,32 @@ import type {
   DownloadTask,
   FavoriteEntry,
   HistoryEntry,
+  MangaDetails,
+  MangaDownloadTask,
+  MangaFavoriteEntry,
+  MangaHistoryEntry,
+  MangaPage,
+  MangaSummary,
   PipStatus,
   ProviderConfig,
+  ReadingProgress,
   ShikimoriAuthInfo,
   StreamsResponse,
   WatchProgress,
 } from "./types";
+
+const USE_HTTP_CUSTOM_SCHEME =
+  typeof navigator !== "undefined" &&
+  (/windows|android/i.test(navigator.userAgent));
+
+export function mangaImageUrl(url: string | null | undefined, providerId?: string): string {
+  if (!url) return "";
+  const origin = USE_HTTP_CUSTOM_SCHEME
+    ? "http://hikari-manga.localhost"
+    : "hikari-manga://localhost";
+  const provPart = providerId ? `&provider=${encodeURIComponent(providerId)}` : "";
+  return `${origin}/page?url=${encodeURIComponent(url)}${provPart}`;
+}
 
 export interface DiscordPresencePayload {
   clientId: string;
@@ -168,4 +188,91 @@ export const api = {
   clearDiscordPresence: () => invoke<void>("clear_discord_presence"),
 
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  // ---- Manga ----
+
+  fetchMangaCatalog: (params: {
+    query?: string;
+    order?: string;
+    page?: number;
+    sourceMode?: "shikimori" | "providers";
+  }) =>
+    invoke<MangaSummary[]>("fetch_manga_catalog", {
+      query: params.query ?? null,
+      order: params.order ?? "popularity",
+      page: params.page ?? 1,
+      sourceMode: params.sourceMode ?? "providers",
+    }),
+
+  getMangaDetails: (manga: MangaSummary) =>
+    invoke<MangaDetails>("get_manga_details", { manga }),
+
+  getMangaPages: (params: { providerId: string; chapterRef: string }) =>
+    invoke<MangaPage[]>("get_manga_pages", params),
+
+  saveReadingProgress: (progress: ReadingProgress) =>
+    invoke<void>("save_reading_progress", { progress }),
+
+  getReadingProgress: (mangaKey: string) =>
+    invoke<ReadingProgress | null>("get_reading_progress", { mangaKey }),
+
+  listMangaHistory: (limit = 40) =>
+    invoke<MangaHistoryEntry[]>("list_manga_history", { limit }),
+
+  setMangaFavorite: (params: {
+    mangaKey: string;
+    listStatus: string;
+    readChapters: number;
+    userScore?: number | null;
+  }) =>
+    invoke<void>("set_manga_favorite", {
+      mangaKey: params.mangaKey,
+      listStatus: params.listStatus,
+      readChapters: params.readChapters,
+      userScore: params.userScore ?? null,
+    }),
+
+  listMangaFavorites: () => invoke<MangaFavoriteEntry[]>("list_manga_favorites"),
+
+  removeMangaFavorite: (mangaKey: string) =>
+    invoke<void>("remove_manga_favorite", { mangaKey }),
+
+  listMangaProviders: () => invoke<ProviderConfig[]>("list_manga_providers"),
+
+  saveMangaProvider: (config: ProviderConfig) =>
+    invoke<void>("save_manga_provider", { config }),
+
+  syncShikiMangaRate: (params: {
+    shikimoriId: number;
+    status: string;
+    chapters: number;
+    score?: number | null;
+  }) =>
+    invoke<void>("sync_shiki_manga_rate", {
+      shikimoriId: params.shikimoriId,
+      status: params.status,
+      chapters: params.chapters,
+      score: params.score ?? null,
+    }),
+
+  startMangaDownload: (params: {
+    mangaKey: string;
+    mangaTitle: string;
+    providerId: string;
+    chapterRef: string;
+    chapterNum: number;
+    chapterLabel: string;
+    chapterTitle: string | null;
+    language: string;
+  }) => invoke<MangaDownloadTask>("start_manga_download", params),
+
+  listMangaDownloads: () => invoke<MangaDownloadTask[]>("list_manga_downloads"),
+
+  cancelMangaDownload: (id: string) => invoke<void>("cancel_manga_download", { id }),
+
+  deleteMangaDownload: (id: string, deleteFiles: boolean) =>
+    invoke<void>("delete_manga_download", { id, deleteFiles }),
+
+  onMangaDownloadProgress: (cb: (task: MangaDownloadTask) => void): Promise<UnlistenFn> =>
+    listen<MangaDownloadTask>("manga-download-progress", (e) => cb(e.payload)),
 };

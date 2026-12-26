@@ -1,4 +1,6 @@
 const COMMANDS: &[&str] = &[
+    "get_device_info",
+    "start_voice_search",
     "init_player",
     "load",
     "set_paused",

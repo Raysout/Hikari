@@ -158,6 +158,68 @@ html.is-android .btn.sm {
   }
 }
 
+/* ================= Google TV / Android TV (10-foot UI) ================= */
+html.is-tv {
+  --muted: #b6bfd8;
+  --border: rgba(255, 255, 255, 0.13);
+  font-size: 15px;
+}
+
+html.is-tv ::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+html.is-tv .page-view {
+  padding: 18px 24px 28px 20px;
+  gap: 14px;
+}
+
+html.is-tv .btn {
+  min-height: 38px;
+  padding: 7px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 9px;
+}
+
+html.is-tv .btn.sm {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+html.is-tv .pill {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+html.is-tv .tv-focused,
+html.is-tv :focus-visible {
+  outline: 3px solid var(--accent) !important;
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 4px rgba(var(--accent-rgb), 0.3),
+    0 8px 20px rgba(0, 0, 0, 0.5) !important;
+  position: relative;
+  z-index: 6;
+}
+
+html.is-tv .tv-editing {
+  outline: 3px solid #22c55e !important;
+  box-shadow: 0 0 0 5px rgba(34, 197, 94, 0.28) !important;
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+html.is-tv button,
+html.is-tv input,
+html.is-tv select {
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+
 html.is-android .page-view {
   padding: 14px calc(12px + env(safe-area-inset-right)) calc(88px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
 }

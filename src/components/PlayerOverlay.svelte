@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api } from "../lib/api";
   import { syncDiscordWatching } from "../lib/discord";
   import { formatClock, getDict, pickAnimeTitle } from "../lib/i18n";
-  import { isAndroidPlatform, playerBackend } from "../lib/player";
+  import { isAndroidPlatform, playerBackend, type RemoteMediaKeyAction } from "../lib/player";
+  import { focusFirstInScope, setTvKeyInterceptor, type TvNavAction } from "../lib/tvNav";
   import type {
     AnimeDetails,
     AppSettings,
@@ -22,6 +24,7 @@
     initialQuality: string;
     startSec: number;
     settings: AppSettings;
+    tvMode?: boolean;
     onClose: () => void;
     onDownloadCurrent: (stream: StreamOption, ep: EpisodeInfo, voice: VoiceoverOption, src: ProviderSourceMatch) => void;
   }
@@ -34,6 +37,7 @@
     initialQuality,
     startSec,
     settings,
+    tvMode = false,
     onClose,
     onDownloadCurrent,
   }: Props = $props();
@@ -57,6 +61,7 @@
   let errorMsg = $state<string | null>(null);
 
   let pip = $state<PipStatus>({ isPip: false, clickThrough: false });
+  let isFullscreen = $state(false);
   let hudVisible = $state(true);
   let hideTimer: number | null = null;
   let saveTimer: number | null = null;
@@ -66,6 +71,8 @@
   let gestureHint = $state<string | null>(null);
   let drawerOpen = $state(false);
   let nextDismissed = $state(false);
+  let tvSeekPeek = $state(false);
+  let seekPeekTimer: number | null = null;
   let tapFeedback = $state<{ side: "left" | "right"; label: string } | null>(null);
   let seekHoverPct = $state<number | null>(null);
   let seekHoverSec = $state(0);
@@ -80,6 +87,7 @@
   let tapTimer: number | null = null;
   const t = $derived(getDict(settings.language));
   const playerTitle = $derived(pickAnimeTitle(details.summary, settings.titleLanguage));
+  const appWindow = !isAndroidPlatform ? getCurrentWindow() : null;
 
   function showHint(text: string) {
     gestureHint = text;
@@ -238,7 +246,164 @@
     if (hideTimer) window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(() => {
       if (!paused && !drawerOpen) hudVisible = false;
-    }, 2400);
+    }, tvMode ? 4800 : 2400);
+  }
+
+  function showSeekPeek() {
+    tvSeekPeek = true;
+    if (seekPeekTimer) window.clearTimeout(seekPeekTimer);
+    seekPeekTimer = window.setTimeout(() => {
+      tvSeekPeek = false;
+    }, 2000);
+  }
+
+  function openDrawer(focusSelector = ".drawer-ep.active") {
+    drawerOpen = true;
+    bumpHud();
+    if (tvMode) {
+      window.setTimeout(() => {
+        if (!focusFirstInScope(".ep-drawer", focusSelector)) {
+          focusFirstInScope(".ep-drawer");
+        }
+      }, 45);
+    }
+  }
+
+  function closeDrawer() {
+    drawerOpen = false;
+    bumpHud();
+    if (tvMode) {
+      window.setTimeout(() => {
+        focusFirstInScope(".hud", "[data-tv-autofocus]");
+      }, 40);
+    }
+  }
+
+  function cycleSpeed() {
+    const speeds = [1, 1.25, 1.5, 2];
+    const idx = speeds.findIndex((s) => Math.abs(s - speed) < 0.01);
+    const next = speeds[(idx + 1) % speeds.length];
+    speed = next;
+    playerBackend.setSpeed(next);
+    bumpHud();
+  }
+
+  function handleRemoteMediaKey(action: RemoteMediaKeyAction) {
+    switch (action) {
+      case "play_pause":
+        void togglePlay();
+        break;
+      case "play":
+        void playerBackend.setPaused(false);
+        bumpHud();
+        break;
+      case "pause":
+        void playerBackend.setPaused(true);
+        bumpHud();
+        break;
+      case "ff":
+        void playerBackend.seekRelative(15);
+        showTapFeedback("right", "+15s");
+        showSeekPeek();
+        break;
+      case "rw":
+        void playerBackend.seekRelative(-15);
+        showTapFeedback("left", "-15s");
+        showSeekPeek();
+        break;
+      case "next":
+        void goEpisode(1);
+        break;
+      case "prev":
+        void goEpisode(-1);
+        break;
+      case "stop":
+        void handleClose();
+        break;
+      case "menu":
+        if (drawerOpen) {
+          closeDrawer();
+        } else {
+          openDrawer();
+        }
+        break;
+    }
+  }
+
+  function handleTvKey(action: TvNavAction, event: KeyboardEvent): boolean {
+    if (!tvMode) return false;
+
+    // Drawer open: let spatial navigation handle arrows/OK inside drawer; Back closes drawer
+    if (drawerOpen) {
+      if (action === "back") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeDrawer();
+        return true;
+      }
+      return false;
+    }
+
+    const hudIsInteractive = hudVisible || paused;
+
+    // Pure playback mode (HUD hidden)
+    if (!hudIsInteractive) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (action === "select") {
+        if (showNextUp && nextEpisode) {
+          void playSpecificEpisode(nextEpisode);
+        } else if (inOpening && episode.opening) {
+          void playerBackend.seekAbsolute(episode.opening.stop);
+        } else if (inEnding && episode.ending && !showNextUp) {
+          void playerBackend.seekAbsolute(episode.ending.stop);
+        } else {
+          void togglePlay();
+          window.setTimeout(() => focusFirstInScope(".hud", "[data-tv-autofocus]"), 40);
+        }
+        return true;
+      }
+      if (action === "left") {
+        void playerBackend.seekRelative(-10);
+        showTapFeedback("left", "-10s");
+        showSeekPeek();
+        return true;
+      }
+      if (action === "right") {
+        void playerBackend.seekRelative(10);
+        showTapFeedback("right", "+10s");
+        showSeekPeek();
+        return true;
+      }
+      if (action === "up" || action === "down") {
+        bumpHud();
+        window.setTimeout(() => {
+          focusFirstInScope(".hud", "[data-tv-autofocus]");
+        }, 40);
+        return true;
+      }
+      if (action === "back") {
+        void handleClose();
+        return true;
+      }
+      return true;
+    }
+
+    // HUD visible mode: refresh auto-hide timer on any key
+    bumpHud();
+    if (action === "back") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!paused) {
+        hudVisible = false;
+      } else {
+        void handleClose();
+      }
+      return true;
+    }
+
+    // Let tvNav handle spatial navigation across HUD controls & seek bar
+    return false;
   }
 
   async function loadEpisodeStream(ep: EpisodeInfo, vo: VoiceoverOption, src: ProviderSourceMatch, seekTo: number) {
@@ -333,6 +498,25 @@
     bumpHud();
   }
 
+  async function syncFullscreen() {
+    if (!appWindow) return;
+    isFullscreen = await appWindow.isFullscreen().catch(() => false);
+  }
+
+  async function setFullscreen(enable: boolean) {
+    if (!appWindow) return;
+    if (enable && pip.isPip) {
+      pip = await api.togglePip(false);
+    }
+    await appWindow.setFullscreen(enable).catch(() => {});
+    await syncFullscreen();
+    bumpHud();
+  }
+
+  async function toggleFullscreen() {
+    await setFullscreen(!isFullscreen);
+  }
+
   async function togglePipMode() {
     if (isAndroidPlatform) {
       await api.togglePip(true);
@@ -340,6 +524,7 @@
       return;
     }
     pip = await api.togglePip();
+    await syncFullscreen();
     bumpHud();
   }
 
@@ -348,6 +533,9 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    if (tvMode) return;
+    const target = e.target as HTMLElement | null;
+    const isFormEl = Boolean(target?.closest("input, select, textarea"));
     if (e.code === "Space") {
       e.preventDefault();
       togglePlay();
@@ -357,6 +545,9 @@
     } else if (e.code === "ArrowLeft") {
       playerBackend.seekRelative(-5);
       bumpHud();
+    } else if (!isAndroidPlatform && (e.code === "F11" || (e.code === "KeyF" && !isFormEl && !e.ctrlKey && !e.altKey && !e.metaKey))) {
+      e.preventDefault();
+      void toggleFullscreen();
     } else if (e.key === "p" || e.key === "P") {
       togglePipMode();
     } else if (e.code === "Escape") {
@@ -364,6 +555,8 @@
         drawerOpen = false;
       } else if (pip.isPip) {
         api.togglePip(false);
+      } else if (isFullscreen) {
+        void setFullscreen(false);
       } else {
         handleClose();
       }
@@ -375,13 +568,21 @@
     if (pip.isPip && !isAndroidPlatform) {
       await api.togglePip(false);
     }
+    if (isFullscreen && appWindow) {
+      await appWindow.setFullscreen(false).catch(() => {});
+      isFullscreen = false;
+    }
     await playerBackend.stopAndDestroy();
     onClose();
   }
 
   function onAndroidBack() {
     if (drawerOpen) {
-      drawerOpen = false;
+      closeDrawer();
+      return;
+    }
+    if (tvMode && hudVisible && !paused) {
+      hudVisible = false;
       return;
     }
     handleClose();
@@ -392,6 +593,11 @@
     document.body.classList.add("player-active");
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("hikari-android-back", onAndroidBack);
+
+    if (tvMode) {
+      setTvKeyInterceptor(handleTvKey);
+    }
+    playerBackend.setMediaKeyListener(handleRemoteMediaKey);
 
     playerBackend.setPipListener((val) => {
       androidPip = val;
@@ -429,6 +635,7 @@
       unsubs.push(
         await api.onPipStatusChanged((s) => {
           pip = s;
+          void syncFullscreen();
         }),
       );
       unsubs.push(
@@ -436,6 +643,14 @@
           togglePlay();
         }),
       );
+      if (appWindow) {
+        unsubs.push(
+          await appWindow.onResized(() => {
+            void syncFullscreen();
+          }),
+        );
+        await syncFullscreen();
+      }
 
       pip = await api.getPipStatus();
       await loadEpisodeStream(episode, voiceover, source, startSec);
@@ -455,8 +670,14 @@
     document.body.classList.remove("player-active");
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("hikari-android-back", onAndroidBack);
+    setTvKeyInterceptor(null);
+    playerBackend.setMediaKeyListener(null);
     playerBackend.setPipListener(null);
+    if (isFullscreen && appWindow) {
+      void appWindow.setFullscreen(false).catch(() => {});
+    }
     if (hideTimer) window.clearTimeout(hideTimer);
+    if (seekPeekTimer) window.clearTimeout(seekPeekTimer);
     if (hintTimer) window.clearTimeout(hintTimer);
     if (tapTimer) window.clearTimeout(tapTimer);
     if (saveTimer) window.clearInterval(saveTimer);
@@ -467,17 +688,29 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="player-stage {pip.isPip ? 'is-pip' : ''}"
+  data-tv-scope="player"
   onmousemove={bumpHud}
   ondblclick={(e) => {
-    if (!isOverlayUiTarget(e.target)) togglePlay();
+    if (!tvMode && !isOverlayUiTarget(e.target)) togglePlay();
   }}
-  ontouchstart={handleTouchStart}
-  ontouchmove={handleTouchMove}
-  ontouchend={handleTouchEnd}
+  ontouchstart={(e) => !tvMode && handleTouchStart(e)}
+  ontouchmove={(e) => !tvMode && handleTouchMove(e)}
+  ontouchend={(e) => !tvMode && handleTouchEnd(e)}
 >
   {#if tapFeedback && !androidPip}
     <div class="tap-ripple {tapFeedback.side}">
       <span>{tapFeedback.label}</span>
+    </div>
+  {/if}
+
+  {#if tvMode && tvSeekPeek && !hudVisible && !paused && !drawerOpen}
+    <div class="tv-seek-peek">
+      <div class="tv-seek-peek-time">{formatClock(timePos)} / {formatClock(duration)}</div>
+      <div class="seek-track">
+        {#if openingStyle}<div class="seek-seg op" style={openingStyle}></div>{/if}
+        {#if endingStyle}<div class="seek-seg ed" style={endingStyle}></div>{/if}
+        <div class="seek-fill" style="width: {progressPct}%"></div>
+      </div>
     </div>
   {/if}
 
@@ -541,10 +774,7 @@
         {#if !pip.isPip}
           <button
             class="hud-btn {drawerOpen ? 'active' : ''}"
-            onclick={() => {
-              drawerOpen = !drawerOpen;
-              bumpHud();
-            }}
+            onclick={() => (drawerOpen ? closeDrawer() : openDrawer())}
           >
             ☰ {t.episodesDrawerBtn}
           </button>
@@ -561,9 +791,11 @@
             {t.gameMode}
           </button>
         {/if}
-        <button class="hud-btn" onclick={togglePipMode} title={t.pipTitle}>
-          {pip.isPip ? t.pipExpand : "PiP"}
-        </button>
+        {#if !tvMode}
+          <button class="hud-btn" onclick={togglePipMode} title={t.pipTitle}>
+            {pip.isPip ? t.pipExpand : "PiP"}
+          </button>
+        {/if}
         {#if pip.isPip}
           <button class="hud-btn" onclick={handleClose}>✕</button>
         {/if}
@@ -599,14 +831,19 @@
           min="0"
           max={Math.max(1, duration)}
           step="0.5"
+          data-tv-focusable
+          data-tv-step="10"
           value={timePos}
-          oninput={(e) => playerBackend.seekAbsolute(Number((e.target as HTMLInputElement).value))}
+          oninput={(e) => {
+            playerBackend.seekAbsolute(Number((e.target as HTMLInputElement).value));
+            bumpHud();
+          }}
         />
       </div>
 
       <div class="controls">
         <div class="left">
-          <button class="hud-btn" onclick={togglePlay}>{paused ? "▶" : "❚❚"}</button>
+          <button class="hud-btn" data-tv-autofocus onclick={togglePlay}>{paused ? "▶" : "❚❚"}</button>
           {#if !pip.isPip}
             <button class="hud-btn" onclick={() => goEpisode(-1)} disabled={currentEpIndex <= 0}>
               ⏮
@@ -624,47 +861,69 @@
 
         {#if !pip.isPip}
           <div class="right">
-            <select
-              class="hud-select"
-              value={voiceover.id}
-              onchange={(e) => switchVoiceover((e.target as HTMLSelectElement).value)}
-            >
-              {#each source.voiceovers as vo}
-                <option value={vo.id}>{vo.name}</option>
-              {/each}
-            </select>
+            {#if tvMode}
+              <button
+                class="hud-btn"
+                onclick={() => openDrawer("[data-tv-drawer-voice].active")}
+              >
+                🎙 {voiceover.name}
+              </button>
 
-            {#if streams.length > 0}
+              {#if streams.length > 0}
+                <button
+                  class="hud-btn"
+                  onclick={() => openDrawer("[data-tv-drawer-quality].active")}
+                >
+                  HD {activeStream?.quality ?? ""}
+                </button>
+              {/if}
+
+              <button class="hud-btn" onclick={cycleSpeed}>
+                {speed}x
+              </button>
+            {:else}
               <select
                 class="hud-select"
-                value={activeStream?.quality ?? ""}
+                value={voiceover.id}
+                onchange={(e) => switchVoiceover((e.target as HTMLSelectElement).value)}
+              >
+                {#each source.voiceovers as vo}
+                  <option value={vo.id}>{vo.name}</option>
+                {/each}
+              </select>
+
+              {#if streams.length > 0}
+                <select
+                  class="hud-select"
+                  value={activeStream?.quality ?? ""}
+                  onchange={(e) => {
+                    const q = (e.target as HTMLSelectElement).value;
+                    const st = streams.find((s) => s.quality === q);
+                    if (st) switchStreamQuality(st);
+                  }}
+                >
+                  {#each streams as st}
+                    <option value={st.quality}>{st.quality}</option>
+                  {/each}
+                </select>
+              {/if}
+
+              <select
+                class="hud-select"
+                value={String(speed)}
                 onchange={(e) => {
-                  const q = (e.target as HTMLSelectElement).value;
-                  const st = streams.find((s) => s.quality === q);
-                  if (st) switchStreamQuality(st);
+                  speed = Number((e.target as HTMLSelectElement).value);
+                  playerBackend.setSpeed(speed);
                 }}
               >
-                {#each streams as st}
-                  <option value={st.quality}>{st.quality}</option>
-                {/each}
+                <option value="1">1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
               </select>
             {/if}
 
-            <select
-              class="hud-select"
-              value={String(speed)}
-              onchange={(e) => {
-                speed = Number((e.target as HTMLSelectElement).value);
-                playerBackend.setSpeed(speed);
-              }}
-            >
-              <option value="1">1.0x</option>
-              <option value="1.25">1.25x</option>
-              <option value="1.5">1.5x</option>
-              <option value="2">2.0x</option>
-            </select>
-
-            {#if !isAndroidPlatform}
+            {#if !isAndroidPlatform && !tvMode}
               <input
                 class="vol"
                 type="range"
@@ -685,26 +944,55 @@
                 ⬇
               </button>
             {/if}
+
+            {#if !isAndroidPlatform && !tvMode}
+              <button
+                class="hud-btn icon-btn {isFullscreen ? 'active' : ''}"
+                onclick={toggleFullscreen}
+                title={isFullscreen ? t.fullscreenExitTitle : t.fullscreenEnterTitle}
+                aria-label={isFullscreen ? t.fullscreenExitTitle : t.fullscreenEnterTitle}
+              >
+                {#if isFullscreen}
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 14h6v6" />
+                    <path d="M20 10h-6V4" />
+                    <path d="M14 20v-6h6" />
+                    <path d="M10 4v6H4" />
+                  </svg>
+                {:else}
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+                    <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+                    <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+                    <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+                  </svg>
+                {/if}
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
+      {#if tvMode}
+        <div class="tv-remote-hint">{t.tvRemoteHint}</div>
+      {/if}
     </div>
   </div>
   {/if}
 
   {#if drawerOpen && !pip.isPip && !androidPip}
-    <div class="drawer-backdrop" role="presentation" onclick={() => (drawerOpen = false)}>
+    <div class="drawer-backdrop" role="presentation" onclick={closeDrawer}>
       <div
         class="ep-drawer"
+        data-tv-scope="drawer"
         role="dialog"
         aria-modal="true"
         tabindex="-1"
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.stopPropagation()}
+        onkeydown={(e) => !tvMode && e.stopPropagation()}
       >
         <div class="drawer-head">
           <span>{t.episodesDrawerBtn} ({voiceover.episodes.length})</span>
-          <button class="hud-btn sm" onclick={() => (drawerOpen = false)}>✕</button>
+          <button class="hud-btn sm" onclick={closeDrawer}>✕</button>
         </div>
 
         <div class="drawer-section">
@@ -713,6 +1001,7 @@
             {#each source.voiceovers as vo (vo.id)}
               <button
                 class="pill drawer-pill {vo.id === voiceover.id ? 'active' : ''}"
+                data-tv-drawer-voice
                 onclick={() => switchVoiceover(vo.id)}
               >
                 {vo.name}
@@ -728,9 +1017,29 @@
               {#each streams as st (st.quality)}
                 <button
                   class="pill drawer-pill {activeStream?.quality === st.quality ? 'active' : ''}"
+                  data-tv-drawer-quality
                   onclick={() => switchStreamQuality(st)}
                 >
                   {st.quality}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if tvMode}
+          <div class="drawer-section">
+            <div class="drawer-label">{t.tvSpeedBtn}</div>
+            <div class="drawer-chips">
+              {#each [1, 1.25, 1.5, 2] as sp (sp)}
+                <button
+                  class="pill drawer-pill {Math.abs(speed - sp) < 0.01 ? 'active' : ''}"
+                  onclick={() => {
+                    speed = sp;
+                    playerBackend.setSpeed(sp);
+                  }}
+                >
+                  {sp}x
                 </button>
               {/each}
             </div>
@@ -941,6 +1250,19 @@
   .hud-btn.active {
     background: var(--accent);
     border-color: transparent;
+  }
+
+  .hud-btn.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 8px;
+  }
+
+  .hud-btn.icon-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
   }
 
   .hud-select {
@@ -1260,5 +1582,160 @@
     min-height: 48px;
     padding: 10px 12px;
     justify-content: center;
+  }
+
+  .tv-seek-peek {
+    position: absolute;
+    left: 38px;
+    right: 38px;
+    bottom: 34px;
+    z-index: 6;
+    padding: 14px 20px;
+    border-radius: 14px;
+    background: rgba(10, 12, 20, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    pointer-events: none;
+  }
+
+  .tv-seek-peek-time {
+    font-size: 17px;
+    font-weight: 700;
+    color: #fff;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tv-remote-hint {
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.68);
+    text-align: center;
+    padding-top: 2px;
+  }
+
+  /* ================= Google TV 10-foot Player ================= */
+  :global(html.is-tv) .top-bar {
+    padding: 26px 38px 18px;
+    background: linear-gradient(to bottom, rgba(6, 8, 14, 0.92), transparent);
+  }
+
+  :global(html.is-tv) .now-playing {
+    font-size: 20px;
+    max-width: 56vw;
+  }
+
+  :global(html.is-tv) .bottom-bar {
+    padding: 20px 38px 28px;
+    gap: 14px;
+    background: linear-gradient(to top, rgba(6, 8, 14, 0.95) 25%, transparent);
+  }
+
+  :global(html.is-tv) .seek-wrap {
+    height: 34px;
+  }
+
+  :global(html.is-tv) .seek-track {
+    height: 10px;
+  }
+
+  :global(html.is-tv) .seek-wrap:has(.seek:global(.tv-focused)) .seek-track,
+  :global(html.is-tv) .seek-wrap:has(.seek:focus-visible) .seek-track {
+    height: 14px;
+    box-shadow: 0 0 0 3px var(--accent), 0 0 18px rgba(var(--accent-rgb), 0.65);
+  }
+
+  :global(html.is-tv) .hud-btn {
+    min-height: 46px;
+    padding: 10px 18px;
+    font-size: 16px;
+    font-weight: 600;
+    border-radius: 10px;
+    background: rgba(20, 24, 38, 0.88);
+  }
+
+  :global(html.is-tv) .time {
+    font-size: 16px;
+    font-weight: 600;
+    padding: 0 6px;
+  }
+
+  :global(html.is-tv) .tap-ripple {
+    width: 136px;
+    height: 136px;
+    font-size: 20px;
+  }
+
+  :global(html.is-tv) .center-pill {
+    font-size: 17px;
+    padding: 14px 24px;
+    border-radius: 14px;
+  }
+
+  :global(html.is-tv) .skip-btn {
+    right: 38px;
+    bottom: 144px;
+    padding: 14px 24px;
+    font-size: 17px;
+    border-radius: 12px;
+  }
+
+  :global(html.is-tv) .next-card {
+    right: 38px;
+    bottom: 144px;
+    width: 390px;
+    padding: 18px 20px;
+    border-radius: 16px;
+    gap: 14px;
+  }
+
+  :global(html.is-tv) .next-kicker {
+    font-size: 13.5px;
+  }
+
+  :global(html.is-tv) .next-title {
+    font-size: 17px;
+  }
+
+  :global(html.is-tv) .ep-drawer {
+    width: 450px;
+    padding: 24px 28px;
+    gap: 16px;
+    background: rgba(12, 15, 25, 0.97);
+  }
+
+  :global(html.is-tv) .drawer-head {
+    font-size: 19px;
+  }
+
+  :global(html.is-tv) .drawer-label {
+    font-size: 14px;
+  }
+
+  :global(html.is-tv) .drawer-chips {
+    flex-wrap: wrap;
+    overflow: visible;
+    max-height: 160px;
+    overflow-y: auto;
+    gap: 8px;
+  }
+
+  :global(html.is-tv) .drawer-pill {
+    font-size: 14px;
+    min-height: 40px;
+  }
+
+  :global(html.is-tv) .drawer-ep {
+    min-height: 56px;
+    padding: 12px 16px;
+    border-radius: 12px;
+  }
+
+  :global(html.is-tv) .drawer-ep-num {
+    font-size: 16px;
+  }
+
+  :global(html.is-tv) .drawer-ep-title {
+    font-size: 13.5px;
   }
 </style>

@@ -10,6 +10,27 @@ use tauri::{Manager, plugin::PluginHandle};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub is_tv: bool,
+    pub sdk_int: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSearchArgs {
+    pub lang: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSearchResult {
+    pub text: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitPlayerArgs {
     pub cache_mb: u32,
 }
@@ -64,6 +85,18 @@ pub struct HikariPlayer<R: Runtime>(PluginHandle<R>);
 
 #[cfg(mobile)]
 impl<R: Runtime> HikariPlayer<R> {
+    pub fn get_device_info(&self) -> Result<DeviceInfo, String> {
+        self.0
+            .run_mobile_plugin::<DeviceInfo>("getDeviceInfo", ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn start_voice_search(&self, args: VoiceSearchArgs) -> Result<VoiceSearchResult, String> {
+        self.0
+            .run_mobile_plugin::<VoiceSearchResult>("startVoiceSearch", args)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn init_player(&self, args: InitPlayerArgs) -> Result<(), String> {
         self.0
             .run_mobile_plugin::<()>("initPlayer", args)
@@ -123,6 +156,21 @@ impl<R: Runtime> HikariPlayer<R> {
             .run_mobile_plugin::<()>("destroyPlayer", ())
             .map_err(|e| e.to_string())
     }
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn get_device_info<R: Runtime>(app: tauri::AppHandle<R>) -> Result<DeviceInfo, String> {
+    app.state::<HikariPlayer<R>>().get_device_info()
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn start_voice_search<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    args: VoiceSearchArgs,
+) -> Result<VoiceSearchResult, String> {
+    app.state::<HikariPlayer<R>>().start_voice_search(args)
 }
 
 #[cfg(mobile)]
@@ -200,6 +248,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     #[cfg(mobile)]
     let builder = builder
         .invoke_handler(tauri::generate_handler![
+            get_device_info,
+            start_voice_search,
             init_player,
             load,
             set_paused,

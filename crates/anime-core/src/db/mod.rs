@@ -1,4 +1,7 @@
 use crate::error::Result;
+use crate::manga::models::{
+    MangaDownloadTask, MangaFavoriteEntry, MangaHistoryEntry, MangaSummary, ReadingProgress,
+};
 use crate::models::{
     AnimeSummary, AppSettings, DownloadStatus, DownloadTask, FavoriteEntry, HistoryEntry,
     ProviderConfig, ShikimoriAuthInfo, WatchProgress,
@@ -10,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
+const MANGA_SQL: &str = include_str!("../../migrations/0002_manga.sql");
+const MANGA_DL_SQL: &str = include_str!("../../migrations/0003_manga_downloads.sql");
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -29,22 +34,59 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(INIT_SQL)?;
+        Self::run_migrations(&conn)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.seed_default_providers()?;
+        db.seed_default_manga_providers()?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(INIT_SQL)?;
+        Self::run_migrations(&conn)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.seed_default_providers()?;
+        db.seed_default_manga_providers()?;
         Ok(db)
+    }
+
+    fn run_migrations(conn: &Connection) -> Result<()> {
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            conn.execute_batch(INIT_SQL)?;
+            conn.execute_batch("PRAGMA user_version = 1;")?;
+        }
+        if version < 2 {
+            conn.execute_batch(MANGA_SQL)?;
+            conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
+        if version < 3 {
+            conn.execute_batch(MANGA_DL_SQL)?;
+            conn.execute_batch("PRAGMA user_version = 3;")?;
+        }
+        Ok(())
+    }
+
+    fn seed_default_manga_providers(&self) -> Result<()> {
+        let defaults = [
+            ("mangalib", "MangaLib", 1, 10, Some("https://api.cdnlibs.org/api")),
+            ("remanga", "Remanga", 1, 20, Some("https://api.remanga.org/api/v2")),
+            ("mangadex", "MangaDex", 1, 30, Some("https://api.mangadex.org")),
+        ];
+        let ts = now_unix();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        for (id, name, enabled, prio, url) in defaults {
+            conn.execute(
+                "INSERT OR IGNORE INTO manga_providers_config (provider_id, display_name, enabled, priority, base_url, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, enabled, prio, url, ts],
+            )?;
+        }
+        Ok(())
     }
 
     fn seed_default_providers(&self) -> Result<()> {
@@ -615,5 +657,460 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute("DELETE FROM shikimori_auth WHERE id = 1", [])?;
         Ok(())
+    }
+
+    // ---- Manga persistence ----
+
+    pub fn upsert_manga(&self, manga: &MangaSummary, synopsis: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let genres_json = serde_json::to_string(&manga.genres)?;
+        let ts = now_unix();
+        conn.execute(
+            "INSERT INTO manga_cache (
+                manga_key, shikimori_id, mal_id, title_ru, title_en, kind, status,
+                year, chapters_total, volumes_total, score, poster_url, synopsis, genres_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(manga_key) DO UPDATE SET
+                shikimori_id = COALESCE(excluded.shikimori_id, manga_cache.shikimori_id),
+                mal_id = COALESCE(excluded.mal_id, manga_cache.mal_id),
+                title_ru = excluded.title_ru,
+                title_en = COALESCE(excluded.title_en, manga_cache.title_en),
+                kind = COALESCE(excluded.kind, manga_cache.kind),
+                status = COALESCE(excluded.status, manga_cache.status),
+                year = COALESCE(excluded.year, manga_cache.year),
+                chapters_total = COALESCE(excluded.chapters_total, manga_cache.chapters_total),
+                volumes_total = COALESCE(excluded.volumes_total, manga_cache.volumes_total),
+                score = COALESCE(excluded.score, manga_cache.score),
+                poster_url = COALESCE(excluded.poster_url, manga_cache.poster_url),
+                synopsis = COALESCE(excluded.synopsis, manga_cache.synopsis),
+                genres_json = excluded.genres_json,
+                updated_at = excluded.updated_at",
+            params![
+                manga.manga_key,
+                manga.shikimori_id,
+                manga.mal_id,
+                manga.title_ru,
+                manga.title_en,
+                manga.kind,
+                manga.status,
+                manga.year,
+                manga.chapters_total,
+                manga.volumes_total,
+                manga.score,
+                manga.poster_url,
+                synopsis,
+                genres_json,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_manga(&self, manga_key: &str) -> Result<Option<(MangaSummary, Option<String>)>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT manga_key, shikimori_id, mal_id, title_ru, title_en, kind, status,
+                        year, chapters_total, volumes_total, score, poster_url, synopsis, genres_json
+                 FROM manga_cache WHERE manga_key = ?1",
+                params![manga_key],
+                |r| {
+                    let genres_raw: String = r.get(13)?;
+                    let genres: Vec<String> = serde_json::from_str(&genres_raw).unwrap_or_default();
+                    let key: String = r.get(0)?;
+                    let summary = MangaSummary {
+                        manga_key: key.clone(),
+                        shikimori_id: r.get(1)?,
+                        mal_id: r.get(2)?,
+                        title_ru: r.get(3)?,
+                        title_en: r.get(4)?,
+                        kind: r.get(5)?,
+                        status: r.get(6)?,
+                        year: r.get(7)?,
+                        chapters_total: r.get(8)?,
+                        volumes_total: r.get(9)?,
+                        score: r.get(10)?,
+                        poster_url: r.get(11)?,
+                        genres,
+                        source_hint: Some(key),
+                    };
+                    let synopsis: Option<String> = r.get(12)?;
+                    Ok((summary, synopsis))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_reading_progress(&self, p: &ReadingProgress) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now_unix();
+        conn.execute(
+            "INSERT INTO reading_progress (
+                manga_key, last_chapter, last_volume, last_chapter_ref, last_page, total_pages,
+                scroll_pct, preferred_provider_id, preferred_group, preferred_lang, reading_mode, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(manga_key) DO UPDATE SET
+                last_chapter = excluded.last_chapter,
+                last_volume = excluded.last_volume,
+                last_chapter_ref = excluded.last_chapter_ref,
+                last_page = excluded.last_page,
+                total_pages = excluded.total_pages,
+                scroll_pct = excluded.scroll_pct,
+                preferred_provider_id = COALESCE(excluded.preferred_provider_id, reading_progress.preferred_provider_id),
+                preferred_group = COALESCE(excluded.preferred_group, reading_progress.preferred_group),
+                preferred_lang = COALESCE(excluded.preferred_lang, reading_progress.preferred_lang),
+                reading_mode = excluded.reading_mode,
+                updated_at = excluded.updated_at",
+            params![
+                p.manga_key,
+                p.last_chapter,
+                p.last_volume,
+                p.last_chapter_ref,
+                p.last_page,
+                p.total_pages,
+                p.scroll_pct,
+                p.preferred_provider_id,
+                p.preferred_group,
+                p.preferred_lang,
+                p.reading_mode,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_reading_progress(&self, manga_key: &str) -> Result<Option<ReadingProgress>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT manga_key, last_chapter, last_volume, last_chapter_ref, last_page, total_pages,
+                        scroll_pct, preferred_provider_id, preferred_group, preferred_lang, reading_mode, updated_at
+                 FROM reading_progress WHERE manga_key = ?1",
+                params![manga_key],
+                |r| {
+                    Ok(ReadingProgress {
+                        manga_key: r.get(0)?,
+                        last_chapter: r.get(1)?,
+                        last_volume: r.get(2)?,
+                        last_chapter_ref: r.get(3)?,
+                        last_page: r.get(4)?,
+                        total_pages: r.get(5)?,
+                        scroll_pct: r.get(6)?,
+                        preferred_provider_id: r.get(7)?,
+                        preferred_group: r.get(8)?,
+                        preferred_lang: r.get(9)?,
+                        reading_mode: r.get(10)?,
+                        updated_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_manga_history(&self, limit: usize) -> Result<Vec<MangaHistoryEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT rp.manga_key, rp.last_chapter, rp.last_volume, rp.last_chapter_ref, rp.last_page,
+                    rp.total_pages, rp.scroll_pct, rp.preferred_provider_id, rp.preferred_group,
+                    rp.preferred_lang, rp.reading_mode, rp.updated_at,
+                    mc.shikimori_id, mc.mal_id, mc.title_ru, mc.title_en, mc.kind, mc.status,
+                    mc.year, mc.chapters_total, mc.volumes_total, mc.score, mc.poster_url, mc.genres_json
+             FROM reading_progress rp
+             LEFT JOIN manga_cache mc ON mc.manga_key = rp.manga_key
+             ORDER BY rp.updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let manga_key: String = r.get(0)?;
+            let progress = ReadingProgress {
+                manga_key: manga_key.clone(),
+                last_chapter: r.get(1)?,
+                last_volume: r.get(2)?,
+                last_chapter_ref: r.get(3)?,
+                last_page: r.get(4)?,
+                total_pages: r.get(5)?,
+                scroll_pct: r.get(6)?,
+                preferred_provider_id: r.get(7)?,
+                preferred_group: r.get(8)?,
+                preferred_lang: r.get(9)?,
+                reading_mode: r.get(10)?,
+                updated_at: r.get(11)?,
+            };
+            let title_ru: Option<String> = r.get(14)?;
+            let manga = title_ru.map(|title_ru| {
+                let genres_raw: String = r.get::<_, Option<String>>(23).unwrap_or(None).unwrap_or_default();
+                let genres: Vec<String> = serde_json::from_str(&genres_raw).unwrap_or_default();
+                MangaSummary {
+                    manga_key: manga_key.clone(),
+                    shikimori_id: r.get(12).unwrap_or(None),
+                    mal_id: r.get(13).unwrap_or(None),
+                    title_ru,
+                    title_en: r.get(15).unwrap_or(None),
+                    kind: r.get(16).unwrap_or(None),
+                    status: r.get(17).unwrap_or(None),
+                    year: r.get(18).unwrap_or(None),
+                    chapters_total: r.get(19).unwrap_or(None),
+                    volumes_total: r.get(20).unwrap_or(None),
+                    score: r.get(21).unwrap_or(None),
+                    poster_url: r.get(22).unwrap_or(None),
+                    genres,
+                    source_hint: Some(manga_key),
+                }
+            });
+            Ok(MangaHistoryEntry { progress, manga })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_manga_favorite(
+        &self,
+        manga_key: &str,
+        list_status: &str,
+        read_chapters: i32,
+        user_score: Option<i32>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now_unix();
+        conn.execute(
+            "INSERT INTO manga_favorites (manga_key, list_status, read_chapters, user_score, synced_shiki, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)
+             ON CONFLICT(manga_key) DO UPDATE SET
+                list_status = excluded.list_status,
+                read_chapters = excluded.read_chapters,
+                user_score = COALESCE(excluded.user_score, manga_favorites.user_score),
+                updated_at = excluded.updated_at",
+            params![manga_key, list_status, read_chapters, user_score, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_manga_favorite(&self, manga_key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM manga_favorites WHERE manga_key = ?1",
+            params![manga_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_manga_favorites(&self) -> Result<Vec<MangaFavoriteEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT mf.manga_key, mf.list_status, mf.read_chapters, mf.user_score, mf.synced_shiki, mf.updated_at,
+                    mc.shikimori_id, mc.mal_id, mc.title_ru, mc.title_en, mc.kind, mc.status,
+                    mc.year, mc.chapters_total, mc.volumes_total, mc.score, mc.poster_url, mc.genres_json
+             FROM manga_favorites mf
+             LEFT JOIN manga_cache mc ON mc.manga_key = mf.manga_key
+             ORDER BY mf.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let manga_key: String = r.get(0)?;
+            let synced_int: i64 = r.get(4)?;
+            let title_ru: Option<String> = r.get(8)?;
+            let manga = title_ru.map(|title_ru| {
+                let genres_raw: String = r.get::<_, Option<String>>(17).unwrap_or(None).unwrap_or_default();
+                let genres: Vec<String> = serde_json::from_str(&genres_raw).unwrap_or_default();
+                MangaSummary {
+                    manga_key: manga_key.clone(),
+                    shikimori_id: r.get(6).unwrap_or(None),
+                    mal_id: r.get(7).unwrap_or(None),
+                    title_ru,
+                    title_en: r.get(9).unwrap_or(None),
+                    kind: r.get(10).unwrap_or(None),
+                    status: r.get(11).unwrap_or(None),
+                    year: r.get(12).unwrap_or(None),
+                    chapters_total: r.get(13).unwrap_or(None),
+                    volumes_total: r.get(14).unwrap_or(None),
+                    score: r.get(15).unwrap_or(None),
+                    poster_url: r.get(16).unwrap_or(None),
+                    genres,
+                    source_hint: Some(manga_key.clone()),
+                }
+            });
+            Ok(MangaFavoriteEntry {
+                manga_key,
+                list_status: r.get(1)?,
+                read_chapters: r.get(2)?,
+                user_score: r.get(3)?,
+                synced_shiki: synced_int != 0,
+                updated_at: r.get(5)?,
+                manga,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_manga_provider_configs(&self) -> Result<Vec<ProviderConfig>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT provider_id, display_name, enabled, priority, base_url, api_token
+             FROM manga_providers_config
+             ORDER BY priority ASC, provider_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let enabled: i64 = r.get(2)?;
+            Ok(ProviderConfig {
+                provider_id: r.get(0)?,
+                display_name: r.get(1)?,
+                enabled: enabled != 0,
+                priority: r.get(3)?,
+                base_url: r.get(4)?,
+                api_token: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_manga_provider_config(&self, cfg: &ProviderConfig) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now_unix();
+        conn.execute(
+            "INSERT INTO manga_providers_config (provider_id, display_name, enabled, priority, base_url, api_token, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(provider_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                enabled = excluded.enabled,
+                priority = excluded.priority,
+                base_url = excluded.base_url,
+                api_token = excluded.api_token,
+                updated_at = excluded.updated_at",
+            params![
+                cfg.provider_id,
+                cfg.display_name,
+                if cfg.enabled { 1 } else { 0 },
+                cfg.priority,
+                cfg.base_url,
+                cfg.api_token,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_manga_download(&self, task: &MangaDownloadTask) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO manga_downloads (
+                id, manga_key, manga_title, provider_id, chapter_ref, chapter_num,
+                chapter_label, chapter_title, language, dir_path, status,
+                pages_downloaded, pages_total, error_message, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                task.id,
+                task.manga_key,
+                task.manga_title,
+                task.provider_id,
+                task.chapter_ref,
+                task.chapter_num,
+                task.chapter_label,
+                task.chapter_title,
+                task.language,
+                task.dir_path,
+                task.status.as_str(),
+                task.pages_downloaded,
+                task.pages_total,
+                task.error_message,
+                task.created_at,
+                task.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_manga_download_state(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        pages_downloaded: i32,
+        pages_total: i32,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now_unix();
+        conn.execute(
+            "UPDATE manga_downloads
+             SET status = ?2, pages_downloaded = ?3, pages_total = ?4, error_message = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![id, status.as_str(), pages_downloaded, pages_total, error_message, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_manga_downloads(&self) -> Result<Vec<MangaDownloadTask>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, manga_key, manga_title, provider_id, chapter_ref, chapter_num,
+                    chapter_label, chapter_title, language, dir_path, status,
+                    pages_downloaded, pages_total, error_message, created_at, updated_at
+             FROM manga_downloads
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let status_str: String = r.get(10)?;
+            Ok(MangaDownloadTask {
+                id: r.get(0)?,
+                manga_key: r.get(1)?,
+                manga_title: r.get(2)?,
+                provider_id: r.get(3)?,
+                chapter_ref: r.get(4)?,
+                chapter_num: r.get(5)?,
+                chapter_label: r.get(6)?,
+                chapter_title: r.get(7)?,
+                language: r.get(8)?,
+                dir_path: r.get(9)?,
+                status: DownloadStatus::parse_status(&status_str),
+                pages_downloaded: r.get(11)?,
+                pages_total: r.get(12)?,
+                error_message: r.get(13)?,
+                created_at: r.get(14)?,
+                updated_at: r.get(15)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_completed_manga_download(&self, chapter_ref: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT dir_path FROM manga_downloads
+                 WHERE chapter_ref = ?1 AND status = 'completed'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![chapter_ref],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_manga_download(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let dir_path: Option<String> = conn
+            .query_row(
+                "SELECT dir_path FROM manga_downloads WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute("DELETE FROM manga_downloads WHERE id = ?1", params![id])?;
+        Ok(dir_path)
     }
 }

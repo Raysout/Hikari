@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "android:tv": "tauri android build --apk -t aarch64 -t armv7"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

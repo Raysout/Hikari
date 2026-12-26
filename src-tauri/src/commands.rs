@@ -5,6 +5,15 @@ use crate::discord_rpc::{DiscordController, DiscordPresencePayload};
 use anime_core::catalog::shikimori::ShikimoriClient;
 use anime_core::db::Database;
 use anime_core::downloader::{DownloadManager, ProgressCallback};
+use anime_core::manga::downloader::{
+    list_local_chapter_pages, MangaDownloadManager, MangaProgressCallback,
+};
+use anime_core::manga::image_cache::MangaImageProxy;
+use anime_core::manga::models::{
+    MangaDetails, MangaDownloadTask, MangaFavoriteEntry, MangaHistoryEntry, MangaPage,
+    MangaSummary, ReadingProgress,
+};
+use anime_core::manga::providers::MangaProviderRegistry;
 use anime_core::models::{
     AnimeDetails, AnimeSummary, AppSettings, DownloadTask, FavoriteEntry, HistoryEntry,
     ProviderConfig, ShikimoriAuthInfo, StreamFormat, StreamOption, WatchProgress,
@@ -55,6 +64,9 @@ pub struct AppState {
     pub db: Database,
     pub shiki: ShikimoriClient,
     pub providers: ProviderRegistry,
+    pub manga_providers: MangaProviderRegistry,
+    pub manga_images: MangaImageProxy,
+    pub manga_downloader: MangaDownloadManager,
     pub downloader: DownloadManager,
     pub default_download_dir: PathBuf,
 }
@@ -613,4 +625,379 @@ pub async fn sync_shiki_rate(
         .sync_user_rate(&auth, shikimori_id, &status, episodes, score)
         .await
         .map_err(|e| e.to_string())
+}
+
+// ---- Manga commands ----
+
+#[tauri::command]
+pub async fn fetch_manga_catalog(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    order: Option<String>,
+    page: Option<u32>,
+    source_mode: Option<String>,
+) -> Result<Vec<MangaSummary>, String> {
+    let page = page.unwrap_or(1);
+    let order = order.unwrap_or_else(|| "popularity".to_string());
+    let mode = source_mode.unwrap_or_else(|| "providers".to_string());
+
+    if mode == "shikimori" {
+        match state
+            .shiki
+            .manga_catalog(query.as_deref(), &order, page, 24)
+            .await
+        {
+            Ok(items) => {
+                for item in &items {
+                    let _ = state.db.upsert_manga(item, None);
+                }
+                return Ok(items);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Shikimori manga catalog failed ({}), falling back to providers",
+                    e
+                );
+            }
+        }
+    }
+
+    let configs = state
+        .db
+        .list_manga_provider_configs()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(q) = query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        if page > 1 {
+            return Ok(vec![]);
+        }
+        let items = state.manga_providers.search_enabled(q, &configs).await;
+        for item in &items {
+            let _ = state.db.upsert_manga(item, None);
+        }
+        return Ok(items);
+    }
+
+    let items = state.manga_providers.latest_enabled(page, 24, &configs).await;
+    for item in &items {
+        let _ = state.db.upsert_manga(item, None);
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn get_manga_details(
+    state: State<'_, AppState>,
+    manga: MangaSummary,
+) -> Result<MangaDetails, String> {
+    let direct_owned: Option<(String, String)> = manga
+        .source_hint
+        .as_deref()
+        .or(Some(manga.manga_key.as_str()))
+        .and_then(|s| s.split_once(':'))
+        .filter(|(pid, _)| *pid != "shikimori" && *pid != "shiki-manga")
+        .map(|(p, id)| (p.to_string(), id.to_string()));
+    let direct_ref = direct_owned
+        .as_ref()
+        .map(|(p, id)| (p.as_str(), id.as_str()));
+
+    let configs = state
+        .db
+        .list_manga_provider_configs()
+        .map_err(|e| e.to_string())?;
+
+    let cached_syn = state
+        .db
+        .get_manga(&manga.manga_key)
+        .ok()
+        .flatten()
+        .and_then(|(_, syn)| syn);
+
+    let shiki_fut = async {
+        if let Some(shiki_id) = manga.shikimori_id {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                state.shiki.manga_details(shiki_id),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        } else {
+            None
+        }
+    };
+
+    let sources_fut = state.manga_providers.resolve_sources(
+        &manga.title_ru,
+        manga.title_en.as_deref(),
+        direct_ref,
+        &configs,
+    );
+
+    let (shiki_res, (sources, fetched_syn)) = tokio::join!(shiki_fut, sources_fut);
+
+    let mut summary = manga;
+    let mut shiki_syn = None;
+    if let Some((shiki_sum, syn)) = shiki_res {
+        if summary.poster_url.is_none() {
+            summary.poster_url = shiki_sum.poster_url;
+        }
+        if summary.genres.is_empty() {
+            summary.genres = shiki_sum.genres;
+        }
+        if summary.score.is_none() {
+            summary.score = shiki_sum.score;
+        }
+        if summary.chapters_total.is_none() {
+            summary.chapters_total = shiki_sum.chapters_total;
+        }
+        if summary.volumes_total.is_none() {
+            summary.volumes_total = shiki_sum.volumes_total;
+        }
+        if summary.mal_id.is_none() {
+            summary.mal_id = shiki_sum.mal_id;
+        }
+        shiki_syn = syn;
+    }
+
+    let synopsis = shiki_syn.or(fetched_syn).or(cached_syn);
+    let _ = state.db.upsert_manga(&summary, synopsis.as_deref());
+
+    Ok(MangaDetails {
+        summary,
+        synopsis,
+        sources,
+    })
+}
+
+#[tauri::command]
+pub async fn get_manga_pages(
+    state: State<'_, AppState>,
+    provider_id: String,
+    chapter_ref: String,
+) -> Result<Vec<MangaPage>, String> {
+    if let Ok(Some(dir_path)) = state.db.find_completed_manga_download(&chapter_ref) {
+        let local_pages = list_local_chapter_pages(std::path::Path::new(&dir_path));
+        if !local_pages.is_empty() {
+            return Ok(local_pages);
+        }
+    }
+
+    let configs = state
+        .db
+        .list_manga_provider_configs()
+        .map_err(|e| e.to_string())?;
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.provider_id == provider_id)
+        .ok_or_else(|| format!("Unknown manga provider: {}", provider_id))?;
+    let prov = state
+        .manga_providers
+        .get(&provider_id)
+        .ok_or_else(|| format!("Manga provider not registered: {}", provider_id))?;
+
+    prov.get_pages(&chapter_ref, &cfg)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_reading_progress(
+    state: State<'_, AppState>,
+    progress: ReadingProgress,
+) -> Result<(), String> {
+    state
+        .db
+        .save_reading_progress(&progress)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_reading_progress(
+    state: State<'_, AppState>,
+    manga_key: String,
+) -> Result<Option<ReadingProgress>, String> {
+    state
+        .db
+        .get_reading_progress(&manga_key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_manga_history(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<MangaHistoryEntry>, String> {
+    state
+        .db
+        .list_manga_history(limit.unwrap_or(40))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_manga_favorite(
+    state: State<'_, AppState>,
+    manga_key: String,
+    list_status: String,
+    read_chapters: i32,
+    user_score: Option<i32>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_manga_favorite(&manga_key, &list_status, read_chapters, user_score)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_manga_favorites(
+    state: State<'_, AppState>,
+) -> Result<Vec<MangaFavoriteEntry>, String> {
+    state.db.list_manga_favorites().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_manga_favorite(
+    state: State<'_, AppState>,
+    manga_key: String,
+) -> Result<(), String> {
+    state
+        .db
+        .remove_manga_favorite(&manga_key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_manga_providers(state: State<'_, AppState>) -> Result<Vec<ProviderConfig>, String> {
+    state
+        .db
+        .list_manga_provider_configs()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_manga_provider(
+    state: State<'_, AppState>,
+    config: ProviderConfig,
+) -> Result<(), String> {
+    state
+        .db
+        .save_manga_provider_config(&config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_shiki_manga_rate(
+    state: State<'_, AppState>,
+    shikimori_id: i64,
+    status: String,
+    chapters: i32,
+    score: Option<i32>,
+) -> Result<(), String> {
+    let auth = state
+        .db
+        .get_shiki_auth()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Not authorized on Shikimori".to_string())?;
+    state
+        .shiki
+        .sync_manga_user_rate(&auth, shikimori_id, &status, chapters, score)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn start_manga_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manga_key: String,
+    manga_title: String,
+    provider_id: String,
+    chapter_ref: String,
+    chapter_num: f64,
+    chapter_label: String,
+    chapter_title: Option<String>,
+    language: String,
+) -> Result<MangaDownloadTask, String> {
+    let configs = state
+        .db
+        .list_manga_provider_configs()
+        .map_err(|e| e.to_string())?;
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.provider_id == provider_id)
+        .ok_or_else(|| format!("Unknown manga provider: {}", provider_id))?;
+    let prov = state
+        .manga_providers
+        .get(&provider_id)
+        .ok_or_else(|| format!("Manga provider not registered: {}", provider_id))?;
+
+    let pages = prov
+        .get_pages(&chapter_ref, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let dl_dir = if settings.download_dir.trim().is_empty() {
+        state.default_download_dir.clone()
+    } else {
+        PathBuf::from(settings.download_dir)
+    };
+
+    let cb: MangaProgressCallback = Arc::new(move |task| {
+        let _ = app.emit("manga-download-progress", &task);
+    });
+
+    state
+        .manga_downloader
+        .enqueue(
+            manga_key,
+            manga_title,
+            provider_id,
+            chapter_ref,
+            chapter_num,
+            chapter_label,
+            chapter_title,
+            language,
+            pages,
+            &dl_dir,
+            Some(cb),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_manga_downloads(state: State<'_, AppState>) -> Result<Vec<MangaDownloadTask>, String> {
+    state
+        .db
+        .list_manga_downloads()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_manga_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .manga_downloader
+        .cancel(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_manga_download(
+    state: State<'_, AppState>,
+    id: String,
+    delete_files: bool,
+) -> Result<(), String> {
+    if let Some(dir_path) = state
+        .db
+        .delete_manga_download(&id)
+        .map_err(|e| e.to_string())?
+    {
+        if delete_files {
+            let _ = std::fs::remove_dir_all(dir_path);
+        }
+    }
+    Ok(())
 }

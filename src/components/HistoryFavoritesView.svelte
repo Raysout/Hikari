@@ -56,9 +56,10 @@
       <div class="empty">{t.historyEmpty}</div>
     {:else}
       <div class="list">
-        {#each history as h (h.progress.animeKey)}
+        {#each history as h, idx (h.progress.animeKey)}
           <button
             class="row"
+            data-tv-autofocus={idx === 0 ? "" : undefined}
             onclick={() => h.anime && onOpenAnime(h.anime)}
             disabled={!h.anime}
           >
@@ -85,9 +86,10 @@
       <div class="empty">{t.favoritesEmpty}</div>
     {:else}
       <div class="list">
-        {#each favorites as f (f.animeKey)}
+        {#each favorites as f, idx (f.animeKey)}
           <button
             class="row"
+            data-tv-autofocus={idx === 0 ? "" : undefined}
             onclick={() => f.anime && onOpenAnime(f.anime)}
             disabled={!f.anime}
           >
@@ -187,5 +189,41 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* ================= Google TV History & Favorites ================= */
+  :global(html.is-tv) h2 {
+    font-size: 24px;
+  }
+
+  :global(html.is-tv) .list {
+    gap: 14px;
+  }
+
+  :global(html.is-tv) .row {
+    padding: 14px 18px;
+    gap: 18px;
+    border-radius: 14px;
+  }
+
+  :global(html.is-tv) .row:global(.tv-focused),
+  :global(html.is-tv) .row:focus-visible {
+    transform: scale(1.015);
+    background: var(--surface-2);
+    border-color: var(--accent);
+  }
+
+  :global(html.is-tv) .thumb {
+    width: 62px;
+    height: 88px;
+    border-radius: 8px;
+  }
+
+  :global(html.is-tv) .title {
+    font-size: 17px;
+  }
+
+  :global(html.is-tv) .sub {
+    font-size: 14px;
   }
 </style>
